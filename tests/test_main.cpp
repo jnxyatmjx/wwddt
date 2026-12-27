@@ -12,6 +12,7 @@ void register_keystore_tests();
 void register_discovery_tests();
 void register_cli_and_sqlite_tests();
 void register_p2_tests();
+void register_zstd_tests();
 void register_p3_tests();
 void register_p4_tests();
 void register_p5_tests();
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
   register_discovery_tests();
   register_cli_and_sqlite_tests();
   register_p2_tests();
+  register_zstd_tests();
   register_p3_tests();
   register_p4_tests();
   register_p5_tests();

@@ -202,6 +202,7 @@ std::string derive_message_summary(
     std::string_view type,
     std::string_view content_text,
     std::string_view parse_status) {
+  if (parse_status == "decompress_failed") return "[decompress_failed]";
   if (parse_status == "compressed_unsupported") {
     return "[compressed]";
   }
@@ -484,7 +485,9 @@ Result<UpsertBatchStats> Store::upsert_messages(const std::vector<Message>& mess
 
   auto sel_res = db_.prepare(
       "SELECT content_hash, status, revision, shard_order, local_id, source_shard,"
-      "       type, sort_key, raw_json, group_sender_source, quote_uid "
+      "       type, sort_key, raw_json, group_sender_source, quote_uid, parse_status,"
+      "       CASE WHEN type='app.chat_history' THEN content_json END,"
+      "       CASE WHEN type='app.quote' THEN content_text END "
       "FROM messages WHERE account_id = ?1 AND msg_uid = ?2;");
   if (!sel_res.ok()) return sel_res.error();
   auto& sel_st = sel_res.value();
@@ -615,11 +618,16 @@ Result<UpsertBatchStats> Store::upsert_messages(const std::vector<Message>& mess
 
       // A recall may replace the row with a nonempty placeholder. Never overwrite
       // an archived body with that placeholder or resurrect it from an older shard.
+      const auto ex_parse = sel_st.column_text(11);
       if (ex_status == "revoked") {
-        ++stats.unchanged;
-        continue;
-      }
-      if (m.status == "revoked" || (ex_type != "revoke" && m.type == "revoke")) {
+        // Only reparse the identical archived source, keeping its revoked status.
+        if (m.content_hash != ex_hash || m.source_shard != ex_source_shard ||
+            (ex_parse != "compressed_unsupported" && ex_parse != "decompress_failed") ||
+            ex_parse == m.parse_status) {
+          ++stats.unchanged;
+          continue;
+        }
+      } else if (m.status == "revoked" || (ex_type != "revoke" && m.type == "revoke")) {
         auto& mark = mark_revoked.value();
         if (auto r = mark.reset(true); !r) return r.error();
         if (auto r = mark.bind_text(1, m.account_id); !r) return r.error();
@@ -637,9 +645,12 @@ Result<UpsertBatchStats> Store::upsert_messages(const std::vector<Message>& mess
         }
       }
       const bool changed = m.content_hash != ex_hash;
-      if (!changed && m.source_shard == ex_source_shard &&
+      // A parser upgrade can change the projection without changing source bytes.
+      if (!changed && m.parse_status == ex_parse && m.source_shard == ex_source_shard &&
           m.sort_key == sel_st.column_text(7) && m.raw_json == sel_st.column_text(8) &&
-          m.group_sender_source == sel_st.column_text(9) && m.quote_uid == sel_st.column_text(10)) {
+          m.group_sender_source == sel_st.column_text(9) && m.quote_uid == sel_st.column_text(10) &&
+          (m.type != "app.chat_history" || m.content_json == sel_st.column_text(12)) &&
+          (m.type != "app.quote" || m.content_text == sel_st.column_text(13))) {
         ++stats.unchanged;
         continue;
       }
@@ -662,7 +673,8 @@ Result<UpsertBatchStats> Store::upsert_messages(const std::vector<Message>& mess
       if (auto r = upd_full_st.bind_text(14, m.content_text); !r.ok()) return r.error();
       if (auto r = upd_full_st.bind_text(15, m.content_json); !r.ok()) return r.error();
       if (auto r = upd_full_st.bind_text(16, m.quote_uid); !r.ok()) return r.error();
-      if (auto r = upd_full_st.bind_text(17, m.status); !r.ok()) return r.error();
+      const auto& status = ex_status == "revoked" ? ex_status : m.status;
+      if (auto r = upd_full_st.bind_text(17, status); !r.ok()) return r.error();
       if (auto r = upd_full_st.bind_int64(18, next_rev); !r.ok()) return r.error();
       if (auto r = upd_full_st.bind_text(19, m.parse_status); !r.ok()) return r.error();
       if (auto r = upd_full_st.bind_int64(20, m.raw_byte_len); !r.ok()) return r.error();

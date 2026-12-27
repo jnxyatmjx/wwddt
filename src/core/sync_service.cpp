@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <map>
 #include <set>
 
@@ -59,14 +60,12 @@ struct Shard {
 
 Result<void> sync_messages(Store& store, const SchemaAdapter& adapter,
                            const std::vector<MirrorDbInput>& inputs,
-                           const AccountRecord& account, const fs::path& account_root,
+                           const AccountRecord& account, const DomainNormalizer& normalizer,
                            const std::set<std::string>& names, bool full,
                            AccountMediaResolver& media_resolver,
                            std::set<std::string>& touched_media_msgs,
                            AccountSyncResult& result) {
-  (void)account_root;
   const auto& id = account.account_id;
-  DomainNormalizer normalizer(adapter.profile());
   std::vector<std::string> warnings;
   auto routes = adapter.build_conversation_routes(inputs, names, &warnings);
   if (!routes) return routes.error();
@@ -130,7 +129,7 @@ Result<void> sync_messages(Store& store, const SchemaAdapter& adapter,
       for (const auto& raw : batch.rows_to_upsert) {
         auto m = normalizer.normalize_message(id, account.self_username, raw);
         if (m.type == "unknown") ++result.unknown_types;
-        if (m.parse_status == "compressed_unsupported") ++result.compressed;
+        if (m.was_compressed) ++result.compressed;
         if (m.parse_status.rfind("xml_", 0) == 0) ++result.xml_errors;
         if (auto mref = extract_media_ref_from_message(m, &raw)) {
           auto ex_msg = store.get_message_by_uid(id, m.msg_uid);
@@ -176,6 +175,7 @@ Result<void> sync_messages(Store& store, const SchemaAdapter& adapter,
 }
 
 Result<void> import_account(Store& store, const SchemaAdapter& adapter, const Account& account,
+                            const DomainNormalizer& normalizer,
                             const std::vector<MirrorDbInput>& inputs, bool full,
                             AccountSyncResult& result) {
   const auto& id = account.account_id;
@@ -185,7 +185,6 @@ Result<void> import_account(Store& store, const SchemaAdapter& adapter, const Ac
   record.platform = account.platform;
   record.schema_fingerprint = result.probe.schema_fingerprint;
 
-  DomainNormalizer normalizer(adapter.profile());
   std::set<std::string> names;
   std::map<std::string, Contact> contacts;
   std::map<std::string, Chatroom> rooms;
@@ -239,7 +238,7 @@ Result<void> import_account(Store& store, const SchemaAdapter& adapter, const Ac
 
   AccountMediaResolver media_resolver(account.root_path);
   std::set<std::string> touched_media_msgs;
-  auto imported = sync_messages(store, adapter, inputs, record, account.root_path, names, full,
+  auto imported = sync_messages(store, adapter, inputs, record, normalizer, names, full,
                                 media_resolver, touched_media_msgs, result);
   if (!imported) return imported;
 
@@ -296,6 +295,19 @@ Result<void> SyncService::check_destination(const fs::path& path, const std::vec
 }
 
 Result<SyncReport> SyncService::run(const SyncOptions& options) {
+  SchemaAdapter adapter;
+  std::size_t limit = DomainNormalizer::kDefaultDecompressedBytes;
+  const auto setting = get_env_utf8("WXDT_MAX_DECOMPRESSED_BYTES");
+  if (!options.probe_only && !setting.empty()) {
+    const auto end = setting.data() + setting.size();
+    const auto parsed = std::from_chars(setting.data(), end, limit);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || limit == 0 || limit > 1024 * 1024 * 1024) {
+      return Error{ErrorLayer::Usage, ErrorCode::InvalidArgument,
+                   "WXDT_MAX_DECOMPRESSED_BYTES must be between 1 and 1073741824"};
+    }
+  }
+  DomainNormalizer normalizer(adapter.profile(), limit);
+
   DiscoveryOptions discovery;
   discovery.explicit_root = options.root;
   std::error_code ec;
@@ -339,7 +351,6 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
   }
   if (auto r = ensure_private_dir(mirror_root); !r) return r.error();
 
-  SchemaAdapter adapter;
   SyncReport report;
   bool key_error = false, io_error = false, integrity_failed = false;
   std::size_t readable = 0;
@@ -422,7 +433,8 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
         auto saved = store.save_db_checkpoint(account.account_id, entry.first, entry.second);
         if (!saved) return saved.error();
       }
-      auto imported = import_account(store, adapter, account, inputs, options.full, result);
+      auto imported = import_account(store, adapter, account, normalizer, inputs,
+                                     options.full, result);
       if (!imported) return imported.error();
       // Bound large initial imports immediately. Watch also prunes idle stores.
       if (options.full || !options.incremental_mirrors) {

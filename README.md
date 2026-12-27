@@ -47,7 +47,19 @@ wxdt sync --root /path/to/xwechat_files --out /private/wxdt
 - **Probe.** `doctor --probe [--root PATH] [--keystore DIR] [--out DIR]` always emits structural JSON. It uses temporary private mirrors, removes them on normal return and leaves the store untouched. It reports redacted accounts, schema fingerprints, candidate bindings, missing and unknown columns, table and index patterns, row-count ranges, type histograms and format counts. No message bodies or raw prefixes appear in the report. See the [Windows verification checklist](P2-PROFILE.md). All current mappings are provisional.
 - **Sync.** `sync --root PATH [--out DIR] [--keystore DIR] [--full] [--json]` processes contact, session and both numbered message shard families (`message/message_N.db` and `message/biz_message_N.db`, decimal N). The default profile prefers the column names reported by the Windows community, including `packed_info_data`. These findings still need local verification. It rebuilds plaintext snapshots with P1 on every run. At the row level, first sync and `--full` read all rows. Other runs refresh metadata and read new message IDs plus the last 200 prior rows per table. Only new or changed rows go through normalization. Use `--full` for older edits. This is an upsert archive, so existing history survives source deletions. Store writes and checkpoints commit together per account. Unavailable sources and incompatible tables are skipped and reported. `--mirror-only` retains the P1 output layout.
 - **Queries.** All three commands use the read-only store, support `--json`, `--out DIR` and `--account ID`, and need no key. `sessions [--limit N]` returns most recent conversations first. `contacts [--search TEXT]` uses literal substring matching. Both return JSON arrays. `show <conv_id> [--limit N] [--before CURSOR]` returns the newest page in chronological order. Use `next_cursor` while `has_more` is true. Default page size is 50. Specify the account ID from sessions if multiple accounts have the same conversation. Revoked messages retain previously synced content.
-- **Limits.** Unmatched tables appear as `orphan:<hash>` until metadata resolves them. Unsupported compression is flagged with the byte count. XML is limited to 256 KiB, depth 32 and 4096 elements. Failed parsing keeps the original text.
+- **Limits.** Unmatched tables appear as `orphan:<hash>` until metadata resolves them. XML is limited to 256 KiB, depth 32 and 4096 elements. Failed XML parsing keeps the original text.
+
+### Compressed messages
+
+**Run `wxdt sync --full` once after upgrading**, using the same root, output directory and keystore. This reprocesses source rows previously marked `compressed_unsupported` and refreshes the search index. Incremental sync skips unchanged rows. Recovery needs the original source row.
+
+wxdt decodes standard zstd frames (`28 b5 2f fd`) in `message_content`. When that column is empty, blank or contains only a group sender prefix, wxdt checks `compress_content`. Decoded text follows the usual group sender and XML parsing rules. Use `show --json` or NDJSON export for structured fields such as `content.quote.content` and `content.record_text` from merged chat histories.
+
+The default output limit is **16 MiB per message**. Set `WXDT_MAX_DECOMPRESSED_BYTES` to a decimal byte count from 1 to 1073741824 before sync, watch or serve. For example, `8388608` sets an 8 MiB limit. Run a full sync after changing the limit. A frame with no size field can use the entire configured buffer. The XML limits apply separately after decompression.
+
+- Successful messages have `parse_status=ok` unless the normal parser reports an XML or type error.
+- Invalid, truncated or oversized zstd frames retain the message with `decompress_failed`, the compressed byte count and a diagnostic in `content.parse_error`. Partial output is discarded.
+- Other compression formats, including gzip, LZ4 and zstd skippable frames, retain `compressed_unsupported`. The sync counter `compressed` includes both successful and unsuccessful compressed messages.
 
 ### Mirror integrity
 
@@ -118,7 +130,7 @@ Shared filters are `--account ID`, `--conv ID`, `--sender NAME` (exact username 
 
 ### Search semantics
 
-- `wxdt search TEXT [--sort relevance|time] [--limit N] [--cursor C] [filters] [--json]` treats the whole query as literal text. Search covers the body, extracted XML title, description and filename, sender display name and conversation name. The default limit is 50. Index results use BM25 by default. Time order is newest first. Pass `next_cursor` with the same query, filters and sort until `has_more` is false. Cursors are for an unchanged store, since a sync can change scores and ordering.
+- `wxdt search TEXT [--sort relevance|time] [--limit N] [--cursor C] [filters] [--json]` treats the whole query as literal text. Search covers the body, extracted XML title, description, filename, quoted content and merged history text, sender display name and conversation name. The default limit is 50. Index results use BM25 by default. Time order is newest first. Pass `next_cursor` with the same query, filters and sort until `has_more` is false. Cursors are for an unchanged store, since a sync can change scores and ordering.
 - SQLite needs FTS5 with the trigram tokenizer for indexed searches of three or more Unicode characters. Check `wxdt doctor --json` for `environment.fts5_trigram` and `environment.search_degraded`, including on Windows with vcpkg. The probe creates a virtual table in memory. The external-content FTS5 table uses a view over P2 data, keeping one copy of the message body and allowing SQLite to generate snippets. Store writer triggers update the index in the same transaction, including display-name changes. Use wxdt for writes. The index never reads the source WeChat FTS database.
 - One or two characters use a bounded literal scan. Supply at least one of `--conv`, `--from` or `--to`. The same requirement applies to all text queries when FTS5/trigram is absent or the index needs rebuilding. Scans use time order and SQLite's default ASCII case folding. JSON includes `hits`, `mode` (`index` or `scan`), `sort`, `degraded`, `exit_code` and pagination fields. Only `snippet` has escaped HTML with generated `<mark>` tags. Treat every other string as plain untrusted data.
 - A normal short query succeeds with code 0. A missing index or tokenizer gives `degraded=true` and code 5 for a completed search or search-based export. Missing scan scope or invalid times give code 2. Set `WXDT_DISABLE_FTS=1` to exercise fallback. A write session in fallback mode invalidates the index. The next FTS-capable sync rebuilds it.
@@ -188,15 +200,18 @@ Requirements:
 - CMake ≥ 3.20
 - **OpenSSL (`libcrypto`)** — **required**
 - **SQLite3** — **required** for probing, storage and tests (use a recent release with `SQLITE_FCNTL_RESERVE_BYTES`)
+- **zstd** (libzstd ≥ 1.3.0, BSD license) — **required** for message decompression
 - **`ffmpeg` CLI** — **optional** runtime subprocess for SILK/AMR voice transcoding to OGG/Opus or WAV (degrades gracefully to `unsupported` with raw extraction preserved when absent)
+
+CMake checks the zstd config package (shared target first, then static), pkg-config (`libzstd`), then the header and library paths. Install the development package when possible. A Linux runtime-only installation with `libzstd.so.1` also works. When `zstd.h` is unavailable, wxdt uses minimal stable C API declarations in `src/core/zstd_api.h`. The library is always required.
 
 ### Linux (Debian / Ubuntu)
 
-Install build tools and `libssl-dev` and `libsqlite3-dev`:
+Install the build tools and development packages.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake libssl-dev libsqlite3-dev
+sudo apt-get install -y build-essential cmake libssl-dev libsqlite3-dev libzstd-dev
 ```
 
 Configure, build, and run tests:
@@ -209,10 +224,10 @@ ctest --test-dir build --output-on-failure
 
 ### Windows (MSVC + vcpkg)
 
-Install `openssl` and `sqlite3` via [vcpkg](https://github.com/microsoft/vcpkg):
+Install `openssl`, `sqlite3` and `zstd` via [vcpkg](https://github.com/microsoft/vcpkg):
 
 ```powershell
-vcpkg install openssl:x64-windows sqlite3:x64-windows
+vcpkg install openssl:x64-windows sqlite3:x64-windows zstd:x64-windows
 ```
 
 Configure with `CMAKE_TOOLCHAIN_FILE`, build, and run tests:
@@ -235,7 +250,7 @@ Run the full synthetic test suite via CTest (uses zero real user data):
 ctest --test-dir build --output-on-failure
 ```
 
-Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`):
+Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `zstd`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`):
 
 ```bash
 ./build/wxdt_tests

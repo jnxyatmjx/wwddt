@@ -101,7 +101,7 @@ struct Message {
   // "normal" or "revoked"
   std::string status = "normal";
   std::int64_t revision = 1;
-  // "ok", "compressed_unsupported", "xml_malformed", "xml_security_rejected", "unknown_type"
+  // "ok", "decompress_failed", "compressed_unsupported", "xml_malformed", "xml_security_rejected", "unknown_type"
   std::string parse_status = "ok";
   std::int64_t raw_byte_len = 0;
   std::string content_hash;
@@ -109,6 +109,9 @@ struct Message {
   std::string source_shard;
   std::string source_table;
   std::string raw_json = "{}";
+
+  // Transient flag for sync statistics, including successfully decoded messages.
+  bool was_compressed = false;
 
   // Non-zero when a 10002 <sysmsg type="revokemsg"> message references an earlier server_id.
   std::int64_t revoked_target_server_id = 0;
@@ -137,6 +140,7 @@ struct AppMsgInfo {
   int appmsg_type = 0;
   std::string title;
   std::string des;
+  std::string record_text;
   std::string url;
   std::string file_name;
   std::string file_ext;
@@ -240,8 +244,11 @@ std::string classify_appmsg_subtype(int appmsg_type);
 
 class DomainNormalizer {
  public:
-  explicit DomainNormalizer(const SchemaProfile& profile = SchemaProfile::wechat4_default())
-      : profile_(profile) {}
+  static constexpr std::size_t kDefaultDecompressedBytes = 16 * 1024 * 1024;
+  explicit DomainNormalizer(
+      const SchemaProfile& profile = SchemaProfile::wechat4_default(),
+      std::size_t max_decompressed_bytes = kDefaultDecompressedBytes)
+      : profile_(profile), max_decompressed_bytes_(max_decompressed_bytes) {}
 
   Contact normalize_contact(
       std::string_view account_id,
@@ -269,6 +276,7 @@ class DomainNormalizer {
 
  private:
   const SchemaProfile& profile_;
+  std::size_t max_decompressed_bytes_;
 };
 
 }  // namespace wxdt

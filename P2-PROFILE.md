@@ -88,7 +88,7 @@
 58. 应用 XML 的 `appmsg` 位于根或根的直接子节点。核对 `type/title/des/url/filename`、`appattach` 下的 `filename/fileext/totallen`，以及 `refermsg` 下的 `type/svrid/fromusr/chatusr/displayname/content`。文件名缺失时可回退标题，引用按同会话服务器 ID 关联。
 59. 应用子类型暂按 3 音乐、5 链接、6 文件、19 聊天记录、33 和 36 小程序、57 引用、2000 转账、2001 红包处理。
 60. 撤回通知候选为类型 10002 的 `sysmsg`，属性 `type=revokemsg` 或含 `revokemsg` 子节点，目标为 `newmsgid`，提示文本为 `replacemsg`。
-61. 内容可为 UTF-8 文本、XML 或二进制。核对主列和独立压缩列的使用条件。当前根据 zstd（含可跳过帧）、LZ4、gzip 魔数标记，保留长度，不解压。核实附加二进制列的实际格式。
+61. 内容可为 UTF-8 文本、XML 或二进制。核对主列和独立压缩列的使用条件。当前优先读取主列，主列为空、空白或仅含群发送者前缀时读取独立压缩列。标准 zstd 帧限长解压，默认上限 16 MiB。zstd 可跳过帧、LZ4、gzip 保留长度并标记为不支持。核实附加二进制列的实际格式。
 62. 已验证的 schema 指纹集为空。探查匹配候选且未缺必需项时返回 `compatible`，人工核实指纹加入集合后才可能返回 `verified`。
 
 ## 大库、媒体与索引复核

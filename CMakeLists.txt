@@ -41,6 +41,40 @@ if(SQLite3_FOUND)
   message(STATUS "SQLite3 found (${SQLite3_VERSION})")
 endif()
 
+find_package(zstd CONFIG QUIET)
+if(TARGET zstd::libzstd_shared)
+  set(WXDT_ZSTD_TARGET zstd::libzstd_shared)
+elseif(TARGET zstd::libzstd_static)
+  set(WXDT_ZSTD_TARGET zstd::libzstd_static)
+else()
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd>=1.3.0)
+  endif()
+  if(TARGET PkgConfig::ZSTD)
+    set(WXDT_ZSTD_TARGET PkgConfig::ZSTD)
+  else()
+    find_path(WXDT_ZSTD_INCLUDE_DIR NAMES zstd.h)
+    find_library(WXDT_ZSTD_LIBRARY NAMES zstd zstd_static libzstd libzstd.so.1)
+    if(NOT WXDT_ZSTD_LIBRARY)
+      message(FATAL_ERROR "zstd is required. Install it with:\n"
+        "  Linux (Debian/Ubuntu): sudo apt-get install libzstd-dev\n"
+        "  Windows (vcpkg): vcpkg install zstd:x64-windows\n"
+        "  and pass -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake")
+    endif()
+    add_library(wxdt_zstd UNKNOWN IMPORTED)
+    set_target_properties(wxdt_zstd PROPERTIES IMPORTED_LOCATION "${WXDT_ZSTD_LIBRARY}")
+    if(WXDT_ZSTD_INCLUDE_DIR)
+      target_include_directories(wxdt_zstd INTERFACE "${WXDT_ZSTD_INCLUDE_DIR}")
+    else()
+      message(STATUS "zstd.h not found, using minimal C API declarations")
+    endif()
+    message(STATUS "zstd library: ${WXDT_ZSTD_LIBRARY}")
+    set(WXDT_ZSTD_TARGET wxdt_zstd)
+  endif()
+endif()
+message(STATUS "zstd target: ${WXDT_ZSTD_TARGET}")
+
 add_library(wxdt_core STATIC
   src/core/platform.cpp
   src/core/json_min.cpp
@@ -71,7 +105,7 @@ target_include_directories(wxdt_core PUBLIC
 )
 
 target_compile_definitions(wxdt_core PUBLIC WXDT_HAVE_SQLITE3=1 WXDT_VERSION="${PROJECT_VERSION}")
-target_link_libraries(wxdt_core PUBLIC OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+target_link_libraries(wxdt_core PUBLIC OpenSSL::Crypto SQLite::SQLite3 Threads::Threads ${WXDT_ZSTD_TARGET})
 
 if(WIN32)
   target_link_libraries(wxdt_core PUBLIC crypt32 advapi32 shell32 ws2_32)
@@ -99,6 +133,7 @@ add_executable(wxdt_tests
   tests/test_discovery.cpp
   tests/test_cli_and_sqlite.cpp
   tests/test_p2.cpp
+  tests/test_zstd.cpp
   tests/test_p3.cpp
   tests/test_p4.cpp
   tests/test_p5.cpp
@@ -125,6 +160,7 @@ set(WXDT_TEST_SUITES
   p2_domain
   p2_sync
   p2_cli
+  zstd
   p3_search
   p3_export
   p3_cli

@@ -1,4 +1,5 @@
 #include "core/domain.h"
+#include "core/zstd_api.h"
 
 #include <openssl/evp.h>
 
@@ -265,6 +266,33 @@ bool try_split_group_sender_prefix(
     return true;
   }
   return false;
+}
+
+Result<std::string> decompress_zstd(Span<const std::uint8_t> data, std::size_t limit) {
+  const auto declared = ZSTD_getFrameContentSize(data.data(), data.size());
+  if (declared == ZSTD_CONTENTSIZE_ERROR) {
+    return Error{ErrorLayer::Domain, ErrorCode::UnsupportedFormat, "Invalid zstd frame header"};
+  }
+  if (declared != ZSTD_CONTENTSIZE_UNKNOWN && declared > limit) {
+    return Error{ErrorLayer::Domain, ErrorCode::UnsupportedFormat, "zstd output exceeds limit"};
+  }
+
+  // The one-shot API never writes past capacity. In particular, an unknown
+  // size cannot bypass the limit. Discard any partial output on error.
+  const auto capacity = declared == ZSTD_CONTENTSIZE_UNKNOWN
+      ? limit : static_cast<std::size_t>(declared);
+  std::string output(capacity, '\0');
+  const auto written = ZSTD_decompress(output.data(), capacity, data.data(), data.size());
+  if (ZSTD_isError(written)) {
+    return Error{ErrorLayer::Domain, ErrorCode::UnsupportedFormat, ZSTD_getErrorName(written)};
+  }
+  output.resize(written);
+  return output;
+}
+
+std::string_view strip_nul_padding(std::string_view text) {
+  while (!text.empty() && text.back() == '\0') text.remove_suffix(1);
+  return text;
 }
 
 // --- Minimal Safe XML DOM/Path Walker ---
@@ -727,6 +755,30 @@ AppMsgXmlResult parse_appmsg_xml_safe(
   res.info.title = appmsg->child_text("title");
   res.info.des = appmsg->child_text("des");
   res.info.url = appmsg->child_text("url");
+
+  // A merged history can embed one recordinfo document as escaped XML
+  // or CDATA. Apply the same safe reader, without recursively expanding items.
+  if (res.info.appmsg_type == 19) {
+    const auto* item = appmsg->child("recorditem");
+    const auto* record = item ? item->child("recordinfo") : nullptr;
+    XmlNode embedded;
+    if (item && !record && !trim_ws(item->text).empty()) {
+      SafeXmlReader inner(item->text, limits);
+      std::string error;
+      if (inner.parse(embedded, error) == XmlParseStatus::Ok) record = &embedded;
+    }
+    if (const auto* list = record ? record->child("datalist") : nullptr) {
+      for (const auto& entry : list->children) {
+        if (ascii_lower(entry.name) != "dataitem") continue;
+        for (const auto* key : {"datatitle", "datadesc"}) {
+          const auto text = entry.child_text(key);
+          if (text.empty()) continue;
+          if (!res.info.record_text.empty()) res.info.record_text += '\n';
+          res.info.record_text += text;
+        }
+      }
+    }
+  }
 
   std::string explicit_filename = appmsg->child_text("filename");
   if (const XmlNode* attach = appmsg->child("appattach")) {
@@ -1305,26 +1357,51 @@ Message DomainNormalizer::normalize_message(
     msg.parse_status = "unknown_type";
   }
 
-  // 1) Check compression magic on content_bytes (or compress_content_bytes when content_bytes empty).
-  const Span<const std::uint8_t> primary_bytes(raw.content_bytes);
-  const Span<const std::uint8_t> secondary_comp(raw.compress_content_bytes);
-  const CompressionProbe comp_primary = detect_compression_magic(primary_bytes);
-  const CompressionProbe comp_secondary =
-      primary_bytes.empty() ? detect_compression_magic(secondary_comp) : CompressionProbe{};
-
-  const bool is_compressed = comp_primary.compressed || comp_secondary.compressed;
-  const CompressionProbe& active_comp = comp_primary.compressed ? comp_primary : comp_secondary;
-  const Span<const std::uint8_t> compressed_span =
-      comp_primary.compressed ? primary_bytes : secondary_comp;
-
-  std::string_view raw_text_view(
-      reinterpret_cast<const char*>(raw.content_bytes.data()), raw.content_bytes.size());
-  while (!raw_text_view.empty() && raw_text_view.back() == '\0') {
-    raw_text_view.remove_suffix(1);
+  // 1) Prefer the primary body. A separate compressed body can also be
+  // accompanied by whitespace or just a group sender prefix in the main column.
+  const bool is_group = is_group_conversation(msg.conv_id);
+  Span<const std::uint8_t> payload(raw.content_bytes);
+  CompressionProbe comp = detect_compression_magic(payload);
+  std::string_view raw_text_view;
+  if (!payload.empty() && !comp.compressed) {
+    raw_text_view = strip_nul_padding({reinterpret_cast<const char*>(payload.data()), payload.size()});
+  }
+  std::string prefix;
+  if (!comp.compressed && !raw.compress_content_bytes.empty()) {
+    std::string_view rest = raw_text_view;
+    if (is_group && !msg.is_self) {
+      try_split_group_sender_prefix(profile_, raw_text_view, prefix, rest);
+    }
+    if (trim_ws(rest).empty()) {
+      payload = raw.compress_content_bytes;
+      comp = detect_compression_magic(payload);
+      if (!comp.compressed) {
+        comp.compressed = true;
+        comp.algorithm = "unknown_blob";
+      }
+      raw_text_view = {};
+    } else {
+      prefix.clear();
+    }
   }
 
-  // 2) Resolve sender (group vs direct) per SchemaProfile priority order!
-  const bool is_group = is_group_conversation(msg.conv_id);
+  std::string decoded;
+  std::string decode_error;
+  msg.was_compressed = comp.compressed;
+  if (comp.algorithm == "zstd") {
+    auto result = decompress_zstd(payload, max_decompressed_bytes_);
+    if (result) {
+      decoded = std::move(result.value());
+      raw_text_view = strip_nul_padding(decoded);
+    } else {
+      decode_error = result.error().message;
+      msg.parse_status = "decompress_failed";
+    }
+  } else if (comp.compressed) {
+    msg.parse_status = "compressed_unsupported";
+  }
+
+  // 2) Resolve sender from metadata or the decoded content.
   std::string_view body_view = raw_text_view;
 
   if (is_group) {
@@ -1344,11 +1421,10 @@ Message DomainNormalizer::normalize_message(
         sender_resolved = true;
         break;
       }
-      if (strat == GroupSenderStrategy::ContentPrefix && !is_compressed && !msg.is_self) {
-        std::string prefix_sender;
-        std::string_view stripped;
-        if (try_split_group_sender_prefix(profile_, raw_text_view, prefix_sender, stripped)) {
-          msg.sender = sanitize_utf8(prefix_sender);
+      if (strat == GroupSenderStrategy::ContentPrefix && !msg.is_self) {
+        std::string_view stripped = raw_text_view;
+        if (!prefix.empty() || try_split_group_sender_prefix(profile_, raw_text_view, prefix, stripped)) {
+          msg.sender = sanitize_utf8(prefix);
           msg.group_sender_source = group_sender_strategy_name(strat);
           body_view = stripped;
           sender_resolved = true;
@@ -1356,9 +1432,8 @@ Message DomainNormalizer::normalize_message(
         }
       }
     }
-    if (sender_resolved && !is_compressed && !msg.is_self &&
-               msg.group_sender_source !=
-                   group_sender_strategy_name(GroupSenderStrategy::ContentPrefix)) {
+    if (sender_resolved && !msg.is_self &&
+        msg.group_sender_source != group_sender_strategy_name(GroupSenderStrategy::ContentPrefix)) {
       std::string dup_sender;
       std::string_view stripped;
       if (try_split_group_sender_prefix(profile_, raw_text_view, dup_sender, stripped) &&
@@ -1405,72 +1480,66 @@ Message DomainNormalizer::normalize_message(
                 JsonValue::make_int(static_cast<std::int64_t>(raw.packed_info_bytes.size())));
   }
 
-  if (is_compressed) {
-    msg.parse_status = "compressed_unsupported";
-    msg.raw_byte_len = static_cast<std::int64_t>(compressed_span.size());
-    msg.content_text = "";
+  if (comp.compressed) {
+    raw_obj.set("compressed_raw_bytes", JsonValue::make_int(static_cast<std::int64_t>(payload.size())));
+    raw_obj.set("compressed_magic", JsonValue::make_string(comp.magic_hex));
+  }
+  if (msg.parse_status == "compressed_unsupported" || msg.parse_status == "decompress_failed") {
+    msg.raw_byte_len = static_cast<std::int64_t>(payload.size());
     content_obj.set("compressed", JsonValue::make_bool(true));
-    content_obj.set("algorithm", JsonValue::make_string(active_comp.algorithm));
-    content_obj.set("magic_hex", JsonValue::make_string(active_comp.magic_hex));
+    content_obj.set("algorithm", JsonValue::make_string(comp.algorithm));
+    content_obj.set("magic_hex", JsonValue::make_string(comp.magic_hex));
     content_obj.set("raw_bytes", JsonValue::make_int(msg.raw_byte_len));
-    raw_obj.set("compressed_raw_bytes", JsonValue::make_int(msg.raw_byte_len));
-    raw_obj.set("compressed_magic", JsonValue::make_string(active_comp.magic_hex));
+    if (!decode_error.empty()) content_obj.set("parse_error", JsonValue::make_string(decode_error));
   } else if (tc.base_type == 49) {
-    // Also check if body_view is empty while compress_content_bytes is non-empty binary!
-    if (trim_ws(body_view).empty() && !raw.compress_content_bytes.empty()) {
-      const CompressionProbe cp2 = detect_compression_magic(raw.compress_content_bytes);
-      msg.parse_status = "compressed_unsupported";
-      msg.raw_byte_len = static_cast<std::int64_t>(raw.compress_content_bytes.size());
-      content_obj.set("compressed", JsonValue::make_bool(true));
-      content_obj.set("algorithm",
-                      JsonValue::make_string(cp2.compressed ? cp2.algorithm : "unknown_blob"));
-      content_obj.set("raw_bytes", JsonValue::make_int(msg.raw_byte_len));
-      raw_obj.set("compressed_raw_bytes", JsonValue::make_int(msg.raw_byte_len));
-    } else {
-      const AppMsgXmlResult xml_res = parse_appmsg_xml_safe(body_view);
-      if (xml_res.status == XmlParseStatus::Ok) {
-        msg.parse_status = "ok";
-        if (xml_res.info.appmsg_type != 0) {
-          msg.type = classify_appmsg_subtype(xml_res.info.appmsg_type);
-          msg.subtype = std::to_string(xml_res.info.appmsg_type);
-        }
-        msg.content_text = !xml_res.info.title.empty() ? xml_res.info.title : xml_res.info.des;
-
-        content_obj.set("appmsg_type", JsonValue::make_int(xml_res.info.appmsg_type));
-        content_obj.set("title", JsonValue::make_string(xml_res.info.title));
-        content_obj.set("des", JsonValue::make_string(xml_res.info.des));
-        content_obj.set("url", JsonValue::make_string(xml_res.info.url));
-        if (!xml_res.info.file_name.empty()) {
-          content_obj.set("file_name", JsonValue::make_string(xml_res.info.file_name));
-        }
-        if (!xml_res.info.file_ext.empty()) {
-          content_obj.set("file_ext", JsonValue::make_string(xml_res.info.file_ext));
-        }
-        if (xml_res.info.file_size > 0) {
-          content_obj.set("file_size", JsonValue::make_int(xml_res.info.file_size));
-        }
-        if (xml_res.info.has_quote) {
-          JsonValue q = JsonValue::make_object();
-          q.set("type", JsonValue::make_int(xml_res.info.quote_type));
-          q.set("server_id", JsonValue::make_int(xml_res.info.quote_server_id));
-          q.set("sender", JsonValue::make_string(xml_res.info.quote_sender));
-          q.set("display_name", JsonValue::make_string(xml_res.info.quote_display_name));
-          q.set("content", JsonValue::make_string(xml_res.info.quote_content));
-          if (xml_res.info.quote_server_id != 0) {
-            msg.quote_uid = compute_msg_uid_by_server_id(
-                account_id, msg.conv_id, xml_res.info.quote_server_id);
-            q.set("quote_uid", JsonValue::make_string(msg.quote_uid));
-          }
-          content_obj.set("quote", std::move(q));
-        }
-      } else {
-        // Parse or security failure: preserve original text, mark parse_status, never drop!
-        msg.parse_status = xml_parse_status_name(xml_res.status);
-        msg.raw_byte_len = static_cast<std::int64_t>(body_view.size());
-        msg.content_text = sanitize_utf8(body_view);
-        content_obj.set("raw_xml", JsonValue::make_string(msg.content_text));
-        content_obj.set("parse_error", JsonValue::make_string(xml_res.error_detail));
+    const AppMsgXmlResult xml_res = parse_appmsg_xml_safe(body_view);
+    if (xml_res.status == XmlParseStatus::Ok) {
+      msg.parse_status = "ok";
+      if (xml_res.info.appmsg_type != 0) {
+        msg.type = classify_appmsg_subtype(xml_res.info.appmsg_type);
+        msg.subtype = std::to_string(xml_res.info.appmsg_type);
       }
+      msg.content_text = !xml_res.info.title.empty() ? xml_res.info.title : xml_res.info.des;
+
+      content_obj.set("appmsg_type", JsonValue::make_int(xml_res.info.appmsg_type));
+      content_obj.set("title", JsonValue::make_string(xml_res.info.title));
+      content_obj.set("des", JsonValue::make_string(xml_res.info.des));
+      content_obj.set("url", JsonValue::make_string(xml_res.info.url));
+      if (!xml_res.info.record_text.empty()) {
+        content_obj.set("record_text", JsonValue::make_string(xml_res.info.record_text));
+        if (msg.content_text.empty()) msg.content_text = xml_res.info.record_text;
+      }
+      if (!xml_res.info.file_name.empty()) {
+        content_obj.set("file_name", JsonValue::make_string(xml_res.info.file_name));
+      }
+      if (!xml_res.info.file_ext.empty()) {
+        content_obj.set("file_ext", JsonValue::make_string(xml_res.info.file_ext));
+      }
+      if (xml_res.info.file_size > 0) {
+        content_obj.set("file_size", JsonValue::make_int(xml_res.info.file_size));
+      }
+      if (xml_res.info.has_quote) {
+        if (msg.content_text.empty()) msg.content_text = xml_res.info.quote_content;
+        JsonValue q = JsonValue::make_object();
+        q.set("type", JsonValue::make_int(xml_res.info.quote_type));
+        q.set("server_id", JsonValue::make_int(xml_res.info.quote_server_id));
+        q.set("sender", JsonValue::make_string(xml_res.info.quote_sender));
+        q.set("display_name", JsonValue::make_string(xml_res.info.quote_display_name));
+        q.set("content", JsonValue::make_string(xml_res.info.quote_content));
+        if (xml_res.info.quote_server_id != 0) {
+          msg.quote_uid = compute_msg_uid_by_server_id(
+              account_id, msg.conv_id, xml_res.info.quote_server_id);
+          q.set("quote_uid", JsonValue::make_string(msg.quote_uid));
+        }
+        content_obj.set("quote", std::move(q));
+      }
+    } else {
+      // Parse or security failure: preserve original text, mark parse_status, never drop!
+      msg.parse_status = xml_parse_status_name(xml_res.status);
+      msg.raw_byte_len = static_cast<std::int64_t>(body_view.size());
+      msg.content_text = sanitize_utf8(body_view);
+      content_obj.set("raw_xml", JsonValue::make_string(msg.content_text));
+      content_obj.set("parse_error", JsonValue::make_string(xml_res.error_detail));
     }
   } else if (tc.base_type == 10002) {
     const std::string clean_body = sanitize_utf8(body_view);
@@ -1499,7 +1568,7 @@ Message DomainNormalizer::normalize_message(
     msg.content_text = clean_body;
     content_obj.set("text", JsonValue::make_string(clean_body));
     if (!tc.known) {
-      msg.raw_byte_len = static_cast<std::int64_t>(raw.content_bytes.size());
+      msg.raw_byte_len = static_cast<std::int64_t>(payload.size());
     }
   }
 

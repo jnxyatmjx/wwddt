@@ -108,7 +108,7 @@ void test_pipeline() {
   WXDT_CHECK(m[3].sender == "direct_sender" && m[3].group_sender_source == "dedicated_column");
   WXDT_CHECK(m[4].sender == "prefix_sender" && m[4].content_text == "body");
   WXDT_CHECK(m[5].revision == 1 && m[5].source_shard == f.shard1);
-  WXDT_CHECK(m[6].parse_status == "compressed_unsupported" && m[6].raw_byte_len == 6);
+  WXDT_CHECK(m[6].parse_status == "decompress_failed" && m[6].raw_byte_len == 6);
   WXDT_CHECK(m[7].type == "app.quote" && m[7].quote_uid == m[0].msg_uid);
   auto cp = checked(store.load_table_checkpoint(account, f.shard0, f.table));
   WXDT_CHECK(cp.exists && cp.max_local_id == 4 && cp.window_hashes.size() == 4);

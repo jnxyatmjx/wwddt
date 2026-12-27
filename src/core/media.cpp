@@ -600,7 +600,7 @@ std::optional<ExtractedMediaRef> extract_media_ref_from_message(
   // 2) Inspect XML payload if present (either in raw->content_bytes for type 49 or msg.content_text).
   std::string raw_xml_buf;
   std::string_view xml_candidate = msg.content_text;
-  if (raw != nullptr && !raw->content_bytes.empty()) {
+  if (raw != nullptr && !msg.was_compressed && !raw->content_bytes.empty()) {
     std::string_view rv(reinterpret_cast<const char*>(raw->content_bytes.data()),
                         raw->content_bytes.size());
     while (!rv.empty() && rv.back() == '\0') rv.remove_suffix(1);

@@ -83,13 +83,16 @@ void search_text(sqlite3_context* ctx, int argc, sqlite3_value** args) noexcept 
           json.find("\"file_name\"") != json.npos) {
         auto obj = parse_json(json);
         if (obj) {
-          for (const auto* key : {"title", "des", "file_name"}) {
-            const auto* field = obj.value().get(key);
+          auto append = [&](const JsonValue* field) {
             if (field && field->is_string() && !field->as_string().empty() &&
                 field->as_string() != value(args[0])) {
               text += "\n" + field->as_string();
             }
+          };
+          for (const auto* key : {"title", "des", "file_name", "record_text"}) {
+            append(obj.value().get(key));
           }
+          if (const auto* quote = obj.value().get("quote")) append(quote->get("content"));
         }
       }
     }
@@ -117,8 +120,9 @@ std::string projection() {
          body + " AS body," + author + " AS author," + room + " AS room" + joins;
 }
 
+// Rebuild once when the indexed projection changes (v2 adds quotes and histories).
 Result<bool> ready(const SqliteDb& db) {
-  auto q = db.prepare("SELECT 1 FROM wxdt_meta WHERE key='trigram' AND value='ready' "
+  auto q = db.prepare("SELECT 1 FROM wxdt_meta WHERE key='trigram' AND value='ready_v2' "
                       "AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_fts')");
   if (!q) return q.error();
   return q.value().step();
@@ -206,7 +210,7 @@ Result<void> SearchIndex::initialize(SqliteDb& db, bool writable) {
           "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(body,author,room,"
           "content='search_content',content_rowid='id',tokenize='trigram');"
           "INSERT INTO message_fts(message_fts) VALUES('rebuild');"
-          "INSERT OR REPLACE INTO wxdt_meta VALUES('trigram','ready');");
+          "INSERT OR REPLACE INTO wxdt_meta VALUES('trigram','ready_v2');");
       if (!r) return r;
     }
     if (auto r = db.exec(triggers()); !r) return r;
