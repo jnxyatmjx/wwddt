@@ -1,0 +1,90 @@
+# P2 Windows 实机核对清单
+
+以下各项均为【需探查】。表名、字段名和候选顺序来自 [wechat4_default_v1](src/core/adapter.cpp)。尚无实机验证过的指纹。建议先在本机运行 `wxdt doctor --probe --root PATH --json`，再用合成用例之外的本机抽查核实语义。结构报告不能验证撤回状态码、发送方向等具体含义。不要分享明文库、密钥或聊天查询输出。
+
+## 表与字段
+
+候选名称按 ASCII 大小写不敏感匹配。列有多个匹配时取下列候选中的第一个。可选表不存在时允许跳过，表存在但缺必需列时报告降级。消息表的必需性按所有分片合计判断。
+
+### contact
+
+1. 必需表 `contact` `WCContact` `rcontact`。
+2. `username` 必需 `username` `user_name` `usrName` `wxid`。
+3. `alias` 可选 `alias` `alias_name` `m_nsAliasName`。
+4. `remark` 可选 `remark` `con_remark` `conRemark` `m_nsRemark`。
+5. `nickname` 可选 `nick_name` `nickname` `m_nsNickName`。
+6. `contact_type` 可选 `local_type` `type` `contact_type` `m_uiType` `verify_flag`。
+7. `avatar_url` 可选 `small_head_url` `big_head_url` `avatar_url` `head_img_url` `m_nsHeadImgUrl` `smallHeadImgUrl` `bigHeadImgUrl`。
+
+### chatroom
+
+8. 可选表 `chatroom` `chat_room` `chatroom_info` `GroupContact`。
+9. `username` 必需 `chatroom_name` `username` `user_name` `room_name` `usrName`。
+10. `owner` 可选 `owner` `room_owner` `chatroom_owner`。
+11. `members_blob` 可选 `member_list` `members` `user_name_list` `room_data` `ext_buffer`。
+12. `display_names` 可选 `display_name_list` `member_nick_list` `room_nick_list`。
+
+### chatroom_member
+
+13. 可选表 `chatroom_member` `chatroom_members` `room_member`。
+14. `room_username` 必需 `room_username` `chatroom_name` `room_name` `chatroom`。
+15. `member_username` 必需 `member_username` `username` `user_name` `wxid`。
+16. `group_nickname` 可选 `group_nickname` `display_name` `member_nickname` `nick_name` `room_nick`。
+
+### session
+
+17. 必需表 `SessionTable` `session` `rconversation` `SessionAbstract`。
+18. `username` 必需 `username` `user_name` `usrName` `strUsrName` `talker` `conv_id`。
+19. `summary` 可选 `summary` `digest` `content` `strContent` `last_msg_summary`。
+20. `last_timestamp` 可选 `last_timestamp` `sort_timestamp` `last_time` `nTime` `update_time` `timestamp` `conversationTime`。
+21. `unread_count` 可选 `unread_count` `unread_cnt` `nUnReadCount` `unReadCount` `unread`。
+22. `last_msg_type` 可选 `last_msg_type` `last_msg_local_type` `msg_type` `nMsgType`。
+23. `last_msg_sender` 可选 `last_msg_sender` `last_sender_display_name` `sender`。
+
+### name2id
+
+24. 可选表 `Name2Id` `wxid_map` `user_id_map`。
+25. `id` 必需 `id` `user_id` `local_id` `name_id` `rowid`。
+26. `username` 必需 `user_name` `username` `usrName` `wxid` `name`。
+
+### message
+
+27. 必需表名前缀 `Msg_`。
+28. `local_id` 必需 `local_id` `localId` `mesLocalID` `msg_id` `id`。
+29. `server_id` 可选 `server_id` `msgSvrID` `mesSvrID` `svr_id` `server_seq`。
+30. `local_type` 必需 `local_type` `type` `mesType` `msg_type`。
+31. `sort_seq` 可选 `sort_seq` `seq` `create_seq` `msgSeq`。
+32. `create_time` 必需 `create_time` `createTime` `mesCreateTime` `timestamp`。
+33. `real_sender_id` 可选 `real_sender_id` `sender_id` `des_id` `name_id`。
+34. `sender_username` 可选 `sender_username` `sender` `real_sender` `talker_wxid` `from_username`。
+35. `is_sender` 可选 `is_sender` `isSend` `is_self`。
+36. `status` 可选 `status` `mesStatus` `msg_status` `flag`。
+37. `message_content` 必需 `message_content` `content` `strContent` `mesContent`。
+38. `compress_content` 可选 `compress_content` `compressed_content` `CompressContent`。
+39. `packed_info_data` 可选 `packed_info_data` `extra_buf` `bytes_extra` `BytesExtra` `ext_info`。
+
+## 路径、身份与数据语义
+
+40. 从账号的 `db_storage` 下识别 `contact/contact.db`、`session/session.db` 和 `message/message_<十进制序号>.db`。验证是否存在其他命名或分片形式。
+41. 每个分片可有多张消息表，同一会话可出现在多个分片。表名为 `Msg_` 加 username 的 UTF-8 字节的 MD5，恰好 32 位十六进制。验证是否存在不同输入规范。
+42. 分片尾部数字用于排序。同一非零服务器 ID 跨分片冲突时，暂以较大分片序号为新，序号相同再比较本地 ID。验证分片迁移时的先后次序。
+43. `local_id` 为表内单调递增整数，适合作增量水位。核对重建、回填、跳号和 ID 重用。
+44. `server_id` 为 64 位整数，非零时在同一账号、会话内唯一。核对 `server_seq` 是否也能作此标识。缺失时使用分片、本地 ID 与创建时间构造兜底 ID。
+45. 同秒消息按 `sort_seq` 排序，无此列时用零，再按分片序号和本地 ID 排序。
+46. 会话活跃时间与消息创建时间使用 Unix 秒或毫秒。当前将大于等于 10¹² 的值除以 1000。核实是否存在微秒等其他单位。
+47. 群标识以 `@chatroom` 结尾，群名取联系人显示名。备注优先于昵称，再回退 username。
+48. `gh_` 前缀标识公众号。仅保留可识别的公众号联系人，不导入其会话与消息。
+49. 内置系统号为 `weixin`、`fmessage`、`newsapp`、`notifymessage`、`qmessage`、`floatbottle`、`medianote`、`brandsessionholder`、`brandservicesessionholder`。
+50. 联系人标志位的含义尚未核实，保留原值。头像列仅作引用。
+51. 群成员列表和群昵称列表按位置对应，分隔符候选依次为分号、BEL（0x07）、换行、逗号。需核实 `room_data` 或 `ext_buffer` 是否为二进制编码。独立群成员表中的非空昵称优先。
+52. 群发送者优先取独立用户名列，再用整数发送者 ID 查同分片 Name2Id，最后尝试内容前缀。核实是否需要其他关联方式。
+53. Name2Id 的显式整数列优先，缺失时尝试 SQLite 隐式 `rowid`。核对实际映射与起始编号。
+54. 群正文前缀为 2 至 64 个英文字母、数字或 `_ - @` 组成的标识，后接冒号与 LF 或 CRLF。核对与独立列同时存在的情况。
+55. `is_sender=1` 视为本人发送，0 视为对方。核实旧版本是否反向。当前不从账号目录名推断 self_username。
+56. 原地撤回状态码候选为 5、10002。核实这些值是否可能是普通发送状态。
+57. 类型码为 64 位整数时，低 32 位为主类型，高 32 位可能是子类型。核对 1 文本、3 图片、34 语音、42 名片、43 视频、47 表情、48 位置、49 应用、50 通话、10000 系统、10002 撤回或其他系统消息。
+58. 应用 XML 的 `appmsg` 位于根或根的直接子节点。核对 `type/title/des/url/filename`、`appattach` 下的 `filename/fileext/totallen`，以及 `refermsg` 下的 `type/svrid/fromusr/chatusr/displayname/content`。文件名缺失时可回退标题，引用按同会话服务器 ID 关联。
+59. 应用子类型暂按 3 音乐、5 链接、6 文件、19 聊天记录、33 和 36 小程序、57 引用、2000 转账、2001 红包处理。
+60. 撤回通知候选为类型 10002 的 `sysmsg`，属性 `type=revokemsg` 或含 `revokemsg` 子节点，目标为 `newmsgid`，提示文本为 `replacemsg`。
+61. 内容可为 UTF-8 文本、XML 或二进制。核对主列和独立压缩列的使用条件。当前根据 zstd（含可跳过帧）、LZ4、gzip 魔数标记，保留长度，不解压。核实附加二进制列的实际格式。
+62. 已验证的 schema 指纹集为空。探查匹配候选且未缺必需项时返回 `compatible`，人工核实指纹加入集合后才可能返回 `verified`。

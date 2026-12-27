@@ -1,0 +1,244 @@
+# wxdt — WeChat 4.x Local Data Tool (P5 Media Indexing, Decoding & Serving)
+
+`wxdt` is a strictly local, read-only C++17 engine and CLI for inspecting and materializing encrypted SQLCipher 4 databases (including WAL replay) and local media from a local desktop WeChat 4.x installation (`xwechat_files`).
+
+## Current Scope (P0–P5)
+
+- **Foundation (`wxdt_core`)**:
+  - Account & source database discovery (`db_storage/{message,contact,session}` validation, candidate roots + `--root`).
+  - Secure key import, automatic form discrimination (`passphrase` 256,000-round PBKDF2-HMAC-SHA512 vs `raw` 32-byte key), and per-salt key storage:
+    - **Linux**: `$XDG_CONFIG_HOME/wxdt/keys.json` (enforces `0700` directory / `0600` file; rejects overly permissive modes).
+    - **Windows**: `%APPDATA%\wxdt\keys.bin` encrypted with DPAPI (current-user scope, `CryptProtectData`) and current-user-only DACL.
+- **Decryption Engine (`wxdt_core`)**:
+  - SQLCipher 4 `PageCodec`: 4096-byte pages, HMAC-SHA512 verification (with little-endian page number), AES-256-CBC decryption, Page 1 SQLite header restoration, 80-byte reserve zeroing.
+  - `WalReplayer`: SQLite WAL parsing (both `0x377f0682` and `0x377f0683` checksum endianness), salt generation checks, cumulative checksum verification, commit-boundary replay, latest-page deduplication, and non-fatal truncation of torn/corrupted tails.
+  - `SnapshotReader`: shared read-only file access (`FILE_SHARE_READ|WRITE|DELETE` on Windows; never opens source DBs with SQLite), pre/post fingerprint verification, and exponential backoff retry.
+  - `MirrorWriter`: atomic full mirror materialization with commit page-count truncation, minimal HMAC-diff incremental page patching, and SQLite3 `PRAGMA integrity_check` verification.
+- **P2** adds schema probing, contact and group normalization, cross-shard message timelines, revisions, recalls and per-table checkpoints.
+- **P3** adds offline full-text search and streaming exports in four formats.
+- **P4** adds incremental watch, a durable event log and a local HTTP/1.1 API with SSE.
+- **P5** adds offline media indexing, a 6-state media state machine (`media.updated` events), handwritten `.dat` XOR image decoding, SILK/AMR header detection with optional system `ffmpeg` voice transcoding, minimal MP4 metadata parsing (`mvhd`/`tkhd`), `GET/HEAD /api/v1/media/{id}`, `wxdt media list/extract`, and real media state / optional HTML `--embed-media` exports.
+- **P1 commands**
+  - `wxdt doctor [--root PATH] [--keystore DIR] [--json]`
+  - `wxdt key import (--from-file PATH | --stdin) [--root PATH] [--keystore DIR] [--json]`
+  - `wxdt key list [--keystore DIR] [--json]`
+  - `wxdt key verify [--root PATH] [--keystore DIR] [--json]`
+  - `wxdt key remove <KEY_ID> [--keystore DIR] [--json]`
+  - `wxdt sync --mirror-only --root PATH --out DIR [--keystore DIR] [--json]`
+
+---
+
+## Local sync and queries
+
+Import your own key through the existing file or stdin flow. The commands below use the same cache directory. Replace the paths and conversation ID with local values.
+
+```bash
+wxdt key import --from-file /private/key.txt --root /path/to/xwechat_files
+wxdt doctor --probe --root /path/to/xwechat_files --json
+wxdt sync --root /path/to/xwechat_files --out /private/wxdt --full --json
+wxdt sessions --out /private/wxdt --limit 20 --json
+wxdt contacts --out /private/wxdt --search Alice --json
+wxdt show example_id --out /private/wxdt --limit 50 --json
+wxdt show example_id --out /private/wxdt --before CURSOR --json
+wxdt sync --root /path/to/xwechat_files --out /private/wxdt
+```
+
+- **Storage.** The default cache is `$XDG_CACHE_HOME/wxdt` or `~/.cache/wxdt` on Linux and `%LOCALAPPDATA%\wxdt` on Windows. Override with `WXDT_CACHE_DIR` or `--out DIR` on sync and P2 query commands. Use a dedicated directory outside the source account. Both `store.db` and `mirror/<account>/...` contain **plaintext**. Use private permissions (0700 directories and 0600 files on Linux, current-user ACLs on Windows), full-disk encryption and backup exclusions. Keep query output private.
+- **Probe.** `doctor --probe [--root PATH] [--keystore DIR] [--out DIR]` always emits structural JSON. It uses temporary private mirrors, removes them on normal return and leaves the store untouched. It reports redacted accounts, schema fingerprints, candidate bindings, missing and unknown columns, table and index patterns, row-count ranges, type histograms and format counts. No message bodies or raw prefixes appear in the report. See the [Windows verification checklist](P2-PROFILE.md). All current mappings are provisional.
+- **Sync.** `sync --root PATH [--out DIR] [--keystore DIR] [--full] [--json]` processes contact, session and numbered message databases. It rebuilds plaintext snapshots with P1 on every run. At the row level, first sync and `--full` read all rows. Other runs refresh metadata and read new message IDs plus the last 200 prior rows per table. Only new or changed rows go through normalization. Use `--full` for older edits. This is an upsert archive, so existing history survives source deletions. Store writes and checkpoints commit together per account. Unavailable sources and incompatible tables are skipped and reported. `--mirror-only` retains the P1 output layout.
+- **Queries.** All three commands use the read-only store, support `--json`, `--out DIR` and `--account ID`, and need no key. `sessions [--limit N]` returns most recent conversations first. `contacts [--search TEXT]` uses literal substring matching. Both return JSON arrays. `show <conv_id> [--limit N] [--before CURSOR]` returns the newest page in chronological order. Use `next_cursor` while `has_more` is true. Default page size is 50. Specify the account ID from sessions if multiple accounts have the same conversation. Revoked messages retain previously synced content.
+- **Limits.** Unmatched tables appear as `orphan:<hash>` until metadata resolves them. Unsupported compression is flagged with the byte count. XML is limited to 256 KiB, depth 32 and 4096 elements. Failed parsing keeps the original text.
+
+## Local media indexing, decoding and extraction
+
+`wxdt` is strictly offline: it **never** fetches missing media from WeChat servers or CDNs. During `sync` (and `watch` / `serve`), `wxdt` extracts media references from message XML/fields, safely resolves candidate paths inside the account directory (rejecting `..` traversal and symlinks/reparse points escaping the account root), and inspects only `stat` metadata plus bounded file headers/tails without full-reading large files.
+
+Run `sync --full` once when upgrading a pre-P5 store to index older messages. Subsequent syncs check indexed paths even when the message text is unchanged. If only a media file changes, `watch` and `serve` pick it up on the next database-triggered sync or periodic reconciliation. Run `sync` to refresh immediately.
+
+The directory and filename rules in `MediaProfile::wechat4_default()` are provisional. They cover candidates such as `msg/attach`, `msg/video`, `msg/file`, `msg/voice`, `msg/emoji`, `business` and `FileStorage/*`. Fallback filename lookup scans up to four levels and 16,384 entries per account. A `missing` result can also mean the layout is unknown or the scan limit was reached.
+
+For files larger than the default 64 KiB header window, the cache key and ETag use the size, header, last 4 KiB, account, relative path and modification time. An edit that preserves all these values can go undetected. The decoded files in `media_cache/` contain plaintext and need the same protection as `store.db`.
+
+```bash
+wxdt media list --store-dir /private/wxdt --json
+wxdt media list --conv example_id --state available --store-dir /private/wxdt --json
+wxdt media extract <MEDIA_ID> --out /private/photo.jpg --store-dir /private/wxdt
+wxdt media extract <VOICE_MEDIA_ID> --format wav --out /private/clip.wav --store-dir /private/wxdt --force
+```
+
+### Media states
+
+Each indexed item in `store.db` (`media` table, with `kind` in `image|voice|video|file|sticker` and `variant` in `original|thumbnail`) tracks one of six explicit states. State transitions when local files appear, disappear or change on subsequent syncs emit `media.updated` events to the durable event log and SSE stream:
+
+| State | Meaning |
+|---|---|
+| `available` | Local file exists and header/structure validation (or transcoding support) succeeded |
+| `thumbnail_only` | Original file is absent locally, but a usable `thumbnail` variant exists locally |
+| `missing` | No local file exists under the account directory (never fetched over the network) |
+| `key_missing` | Suspected WeChat 4.x V4 AES-encrypted `.dat` header (`\x07\x08V1\x08\x07` / `V2` etc.); no key guessing is attempted |
+| `unsupported` | Unrecognized container format, or SILK/AMR voice when system `ffmpeg` is unavailable |
+| `decode_failed` | Recognized image/XOR header whose structural check failed (corrupted XOR or truncated file) |
+
+### Formats and optional `ffmpeg`
+
+- **Images (`.dat` & plaintext)**: Automatically detects plaintext and single-byte XOR `.dat` files for JPEG, PNG, GIF, WebP and BMP, extracts dimensions, and validates basic structure (JPEG SOI/markers/EOI, PNG `IHDR`/`IEND`, GIF trailer, WebP `RIFF`/`VP8*`, BMP header). Thumbnails are indexed from existing local thumbnail files only (no image rescaling/re-encoding library is linked).
+- **Voice (`SILK` / `AMR`) & optional `ffmpeg`**: Detects `#!SILK_V3` (including WeChat `\x02#!SILK_V3`) and `#!AMR` / `#!AMR-WB` headers; duration prefers message XML fields (`voicelength`). System `ffmpeg` is **optional** (reported by `wxdt doctor --json` as `environment.ffmpeg`, overrideable via `WXDT_FFMPEG_PATH` or disabled via `WXDT_DISABLE_FFMPEG=1`):
+  - When `ffmpeg` is available, `wxdt` can invoke it as a non-shell subprocess (with timeout and `0700`/`0600` private temporary staging) for OGG/Opus preview (`?transcode=ogg` or `--format ogg`) or WAV export (`--format wav`).
+  - Sync marks SILK/AMR as `unsupported` when `ffmpeg` is absent. If the executable is present, codec support is checked at conversion time. A failed conversion returns `unsupported` without changing the indexed state. Raw files remain extractable via `wxdt media extract <MEDIA_ID> --out raw.silk` (mode `0600`).
+- **Video & files**: Indexes file size and content hash without decoding; MP4 files undergo a bounds-checked minimal box scan (`ftyp`/`moov`/`mvhd`/`tkhd`, hopping across `mdat`) to extract `duration_ms` and `width`/`height`.
+
+## Search and export
+
+Both commands read the normalized store locally. Run `sync` once after upgrading a P2 store to populate the index for existing messages. Use `--store-dir DIR` to select the directory containing `store.db` or set `WXDT_CACHE_DIR`. Search also accepts the P2 spelling `--out DIR`. For export, `--out PATH` names the destination file.
+
+```bash
+wxdt search '项目计划' --store-dir /private/wxdt --limit 25 --json
+wxdt search '项目计划' --store-dir /private/wxdt --limit 25 --cursor CURSOR --json
+wxdt search '计划' --conv example_id --sender Alice --sort time --store-dir /private/wxdt
+wxdt search 'report' --type app.file --from 2025-01-01T00:00:00 --to 1767225599
+
+wxdt export --format ndjson --out backup.ndjson --store-dir /private/wxdt --conv example_id --include-raw --json
+wxdt export --format html --out timeline.html --conv example_id --embed-media --max-embed-bytes 2097152
+wxdt export --format md --out notes.md --from 2025-01-01 --to 2025-01-31T23:59:59
+wxdt export --format csv --out hits.csv --search '项目计划' --conv example_id --bom
+```
+
+Shared filters are `--account ID`, `--conv ID`, `--sender NAME` (exact username or display name), `--type TYPE` (normalized type), `--from TS` and `--to TS`. Both time bounds are inclusive. Use Unix seconds or local `YYYY-MM-DD[THH:MM[:SS]]` with no zone suffix. A date alone means local midnight. Omitted account filters cover all accounts. Hidden conversations are excluded. Archived originals remain searchable and exportable with `status=revoked`. Use `--exclude-revoked` to skip those rows.
+
+### Search semantics
+
+- `wxdt search TEXT [--sort relevance|time] [--limit N] [--cursor C] [filters] [--json]` treats the whole query as literal text. Search covers the body, extracted XML title, description and filename, sender display name and conversation name. The default limit is 50. Index results use BM25 by default. Time order is newest first. Pass `next_cursor` with the same query, filters and sort until `has_more` is false. Cursors are for an unchanged store, since a sync can change scores and ordering.
+- SQLite needs FTS5 with the trigram tokenizer for indexed searches of three or more Unicode characters. Check `wxdt doctor --json` for `environment.fts5_trigram` and `environment.search_degraded`, including on Windows with vcpkg. The probe creates a virtual table in memory. The external-content FTS5 table uses a view over P2 data, keeping one copy of the message body and allowing SQLite to generate snippets. Store writer triggers update the index in the same transaction, including display-name changes. Use wxdt for writes. The index never reads the source WeChat FTS database.
+- One or two characters use a bounded literal scan. Supply at least one of `--conv`, `--from` or `--to`. The same requirement applies to all text queries when FTS5/trigram is absent or the index needs rebuilding. Scans use time order and SQLite's default ASCII case folding. JSON includes `hits`, `mode` (`index` or `scan`), `sort`, `degraded`, `exit_code` and pagination fields. Only `snippet` has escaped HTML with generated `<mark>` tags. Treat every other string as plain untrusted data.
+- A normal short query succeeds with code 0. A missing index or tokenizer gives `degraded=true` and code 5 for a completed search or search-based export. Missing scan scope or invalid times give code 2. Set `WXDT_DISABLE_FTS=1` to exercise fallback. A write session in fallback mode invalidates the index. The next FTS-capable sync rebuilds it.
+
+### Export files
+
+`wxdt export --format ndjson|html|md|csv --out PATH [--search TEXT] [filters] [--include-raw] [--bom] [--embed-media] [--max-embed-bytes N] [--force] [--json]` streams matching messages oldest first. Without filters it exports all visible messages. A search export includes all matches across pages. NDJSON is the default and retains normalized structured content plus a `media` array (`id`, `media_id`, `kind`, `variant`, `state`, `mime`, `size`, and optional dimensions/duration). HTML is self-contained and script-free; pass `--embed-media` on HTML exports to inline `available` images (including decoded `.dat` images, or `thumbnail_only` thumbnails) as `data:image/...;base64,...` URIs up to `--max-embed-bytes` (default 2 MiB; larger or unavailable media degrade to status placeholders). Markdown groups by local day and includes real media states. CSV uses CRLF, quoted fields and apostrophe prefixes for potential formulas. Use `--bom` for CSV only. The raw extension is opt-in. Unsynced stores without indexed `media` rows fall back to `unsupported` placeholders. No remote media is ever downloaded.
+
+Each export creates `PATH.manifest.json` with tool version, UTC timestamp, redacted account IDs, scope, count and the data file's SHA-256. Both files are **plaintext** and may include third-party data. The manifest also contains filter values, including search text. Use a private directory. Files are staged privately and published with mode 0600 on Linux or a current-user DACL on Windows. Existing data or manifest files cause an error (code 4) unless `--force` is supplied. Each file is published atomically, but the pair is not a single filesystem transaction. Check the manifest hash after an interruption.
+
+## Watch and local HTTP service
+
+Import keys first. Use a dedicated cache and run one writer per account. The following examples use the same private cache as the sync example above.
+
+```bash
+wxdt watch --root /path/to/xwechat_files --out /private/wxdt
+wxdt serve --root /path/to/xwechat_files --out /private/wxdt --port 0
+wxdt serve --root /path/to/xwechat_files --account first --account second --poll-ms 500 --token-file /private/serve.token
+```
+
+Both commands select the account whose supported database or WAL has the newest modification time. Repeat `--account ID` to select multiple accounts. Selection controls synchronization. The authenticated API can read **all accounts in the cache**. Use separate cache directories for separate access boundaries. Both commands accept `--keystore DIR`, `--out DIR`, `--poll-ms 1000`, `--debounce-ms 200` and `--reconcile-ms 3600000`.
+
+Each account runs a full reconciliation on startup and every hour. Between reconciliations, wxdt polls the database and WAL fingerprints, waits for a quiet interval, reuses unchanged mirrors, updates changed pages and checks new rows and the recent window. Persistent read failures trigger exponential retries up to 30 seconds apart. A full reconciliation can take time on large databases. The status endpoint shows when an account first completes synchronization. The store uses SQLite WAL mode. Protect its sidecars just like the plaintext database.
+
+`watch` prints new events as NDJSON, including changes found during startup. Keep the output private. It opens no HTTP socket. Stop either command with Ctrl+C or SIGTERM on Linux, or Ctrl+C / Ctrl+Break on Windows.
+
+### Authentication and requests
+
+The default listener uses `127.0.0.1` and port `0`. Read the actual `port=N` from stdout. `--bind ADDR` accepts a numeric IPv4 or IPv6 address. **There is no TLS. A non-loopback bind can expose the bearer token and plaintext chats.** Keep the loopback default.
+
+The first `serve` generates a 256-bit random token in `serve.token` in the keystore directory, or at `--token-file PATH`. The file is owner-only (0600 on Linux, private DACL on Windows). An existing private file is reused. To rotate, stop the service, remove the dedicated token file and restart. Pass its single line in the HTTP header `Authorization: Bearer TOKEN`. Never place the token in a URL. Use a streaming client that can send headers for SSE.
+
+Use HTTP/1.1 GET with the actual host and port, for example `Host: 127.0.0.1:PORT`. Foreign origins are rejected. The server allows 32 simultaneous connections, 16 KiB of request headers and a 10-second request-header or write deadline. GET bodies and transfer encoding are rejected. JSON responses include Content-Length and support keep-alive. Only `GET /healthz` is public and returns `alive` and `version`. API errors use `{"error":{"code":"bad_request","message":"Invalid request or parameters"}}`. Missing or invalid credentials give 401, invalid parameters 400 and unknown routes 404.
+
+| GET path | Query parameters | Result |
+|---|---|---|
+| `/api/v1/accounts` | None | `accounts` with IDs, platform, status and update time |
+| `/api/v1/sessions` | `limit`, `cursor` | `sessions` in descending last activity order |
+| `/api/v1/contacts` | `search`, `limit`, `cursor` | `contacts` in display name order |
+| `/api/v1/conversations/{id}/messages` | `limit`, `before`, `account` | `messages` in chronological order within each page. Supply `account` for ambiguous IDs |
+| `/api/v1/search` | Required `q`, optional `conv`, `sender`, `from`, `to`, `type`, `limit`, `cursor` | `hits`, snippets, `mode`, `degraded`. Same time and short-query restrictions as CLI search |
+| `/api/v1/media/{id}` | Optional `transcode=ogg\|wav` (voice) | Supports `GET` and `HEAD`, `Range` (`206` / `416`), `ETag` / `If-None-Match` (`304`), real `Content-Type` (on-demand `.dat` decode cached in `<cache>/media_cache/<content_hash>`). Returns `404` (`missing` / `thumbnail_only`) or `409` (`key_missing` / `unsupported` / `decode_failed`) JSON when unavailable |
+| `/api/v1/status` | None | `watch` with per-account sync times, counters and errors, `min_cursor`, `max_cursor`, `degraded`, `search_degraded` |
+| `/api/v1/events` | Optional integer `cursor` | SSE stream |
+
+URL-encode path segments and parameter values. Paginated JSON results carry `has_more` and `next_cursor`. Pass the opaque value back as `cursor` or as `before` for a timeline. Keep filters unchanged. The default page size is 50 and the allowed range is 1 through 1000.
+
+### Event delivery
+
+Each changed entity and its event commit together. Inserts produce `message.created`, content revisions produce `message.updated`, and recalls produce `message.revoked` while preserving the archived original. Session changes produce `conversation.updated`, and local media state or file changes across syncs produce `media.updated`. Unchanged upserts produce no event. Events carry compact references. Fetch bodies through REST. The following is an example frame.
+
+```text
+id: 42
+event: message.updated
+data: {"v":1,"cursor":42,"type":"message.updated","account_id":"a","conv_id":"c","msg_uid":"m","revision":2,"ts":1700000000,"key":"m#2","payload":{"status":"normal"}}
+
+```
+
+A new stream without a cursor starts at the current end. Send `Last-Event-ID: 42` or `?cursor=42` to replay committed events strictly after 42 in batches of up to 500 and continue live. Persist the last processed ID and deduplicate by global cursor. A fresh log accepts cursor 0. Idle streams receive a comment heartbeat every 15 seconds.
+
+The log retains up to seven days or one million entries, whichever limit is reached first. Cleanup runs at startup, on full sync and periodically while watching. An expired cursor yields `sync.reset` and closes the stream. Fetch a full REST snapshot and reconnect from the reset cursor. A subscriber with more than 1000 waiting live events receives `stream.lag` with `resume_from` and disconnects. If the transport fails before the notification arrives, reconnect from the last processed ID.
+
+## Prerequisites & Build Instructions
+
+Requirements:
+- C++17 compiler: GCC ≥ 9 / Clang ≥ 10 on Linux, or MSVC (Visual Studio 2019/2022) on Windows
+- CMake ≥ 3.20
+- **OpenSSL (`libcrypto`)** — **required**
+- **SQLite3** — **required** for probing, storage and tests (use a recent release with `SQLITE_FCNTL_RESERVE_BYTES`)
+- **`ffmpeg` CLI** — **optional** runtime subprocess for SILK/AMR voice transcoding to OGG/Opus or WAV (degrades gracefully to `unsupported` with raw extraction preserved when absent)
+
+### Linux (Debian / Ubuntu)
+
+Install build tools and `libssl-dev` and `libsqlite3-dev`:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake libssl-dev libsqlite3-dev
+```
+
+Configure, build, and run tests:
+
+```bash
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+### Windows (MSVC + vcpkg)
+
+Install `openssl` and `sqlite3` via [vcpkg](https://github.com/microsoft/vcpkg):
+
+```powershell
+vcpkg install openssl:x64-windows sqlite3:x64-windows
+```
+
+Configure with `CMAKE_TOOLCHAIN_FILE`, build, and run tests:
+
+```powershell
+cmake -S . -B build `
+  -DCMAKE_TOOLCHAIN_FILE="C:/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows
+cmake --build build --config Release -j
+ctest --test-dir build -C Release --output-on-failure
+```
+
+---
+
+## Running Tests
+
+Run the full synthetic test suite via CTest (uses zero real user data):
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`):
+
+```bash
+./build/wxdt_tests
+./build/wxdt_tests wal
+```
+
+---
+
+## CLI Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `2` | CLI usage error (including forbidden command-line key arguments) |
+| `3` | Key / KeyStore error (no match, missing key, HMAC failure, insecure keystore permissions) |
+| `4` | Source unreadable (root/account not found, permission denied, unstable snapshot, unsupported format) |
+| `5` | Completed with degradation (e.g., partial source failure, missing required fields, WAL tail truncation or mirror integrity failure) |

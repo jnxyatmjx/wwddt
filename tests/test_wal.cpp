@@ -1,0 +1,192 @@
+#include <cstring>
+#include <vector>
+
+#include "core/kdf.h"
+#include "core/mirror_writer.h"
+#include "core/platform.h"
+#include "core/wal_replayer.h"
+#include "test_framework.h"
+#include "test_helpers.h"
+
+namespace wxdt::test {
+
+namespace {
+
+void run_multi_commit_dedup_and_uncommitted_tail_test(std::uint32_t wal_magic) {
+  const auto salt = make_test_salt(0x11u);
+  const auto raw_key = make_test_raw_key(0x22u);
+  auto dk_res = derive_key_from_raw(raw_key, salt);
+  WXDT_CHECK(dk_res.ok());
+  const DerivedKey& dk = dk_res.value();
+
+  const auto p1_old = make_synthetic_plain_page(1, 0x10u, 0, 2);
+  const auto p2_v1 = make_synthetic_plain_page(2, 0x21u, 0, 2);
+  const auto p2_v2 = make_synthetic_plain_page(2, 0x22u, 0, 3);
+  const auto p3_v1 = make_synthetic_plain_page(3, 0x31u, 0, 3);
+  const auto p2_uncommitted = make_synthetic_plain_page(2, 0x99u, 0, 3);
+
+  SyntheticWalBuilder wal(wal_magic, 0x11223344u, 0x55667788u, 7);
+  // Tx 1: modifies page 1 and page 2 (v1), commits with db_size = 2.
+  wal.append_plain_frame(1, 0, p1_old, dk, salt, 0x01u);
+  wal.append_plain_frame(2, 2, p2_v1, dk, salt, 0x02u);
+
+  // Tx 2: modifies page 2 again (v2, latest wins!) and adds page 3, commits with db_size = 3.
+  wal.append_plain_frame(2, 0, p2_v2, dk, salt, 0x03u);
+  wal.append_plain_frame(3, 3, p3_v1, dk, salt, 0x04u);
+
+  // Trailing uncommitted frame (db_size == 0) with valid checksum -> must NOT be replayed!
+  wal.append_plain_frame(2, 0, p2_uncommitted, dk, salt, 0x05u);
+
+  auto res = WalReplayer::replay(wal.bytes(), dk);
+  WXDT_CHECK(res.ok());
+  const WalReplayResult& r = res.value();
+
+  WXDT_CHECK(r.index.header.present);
+  WXDT_CHECK_EQ(r.index.header.magic, wal_magic);
+  WXDT_CHECK_EQ(r.index.commit_count, 2u);
+  WXDT_CHECK_EQ(r.index.committed_frame_count, 4u);
+  WXDT_CHECK_EQ(r.index.total_valid_frames, 5u);
+  WXDT_CHECK_EQ(r.index.uncommitted_frames_discarded, 1u);
+  WXDT_CHECK(!r.index.truncated_tail);
+  WXDT_CHECK_EQ(r.commit_db_pages(), 3u);
+
+  WXDT_CHECK_EQ(r.pages.size(), 3u);
+  WXDT_CHECK(r.pages.at(1) == p1_old);
+  // Same page multiple frames -> latest committed frame (p2_v2) wins, NOT p2_v1 or p2_uncommitted!
+  WXDT_CHECK(r.pages.at(2) == p2_v2);
+  WXDT_CHECK(r.pages.at(3) == p3_v1);
+}
+
+void test_both_magic_endianness_multi_commit_and_uncommitted_tail() {
+  // 0x377f0682: little-endian checksum words
+  run_multi_commit_dedup_and_uncommitted_tail_test(kWalMagicLittleEndian);
+  // 0x377f0683: big-endian checksum words
+  run_multi_commit_dedup_and_uncommitted_tail_test(kWalMagicBigEndian);
+}
+
+void test_torn_tail_frame_non_fatal_truncation() {
+  const auto salt = make_test_salt(0x33u);
+  const auto raw_key = make_test_raw_key(0x44u);
+  auto dk = derive_key_from_raw(raw_key, salt);
+  WXDT_CHECK(dk.ok());
+
+  const auto p2_committed = make_synthetic_plain_page(2, 0x51u, 0, 2);
+  const auto p2_torn = make_synthetic_plain_page(2, 0x52u, 0, 2);
+
+  SyntheticWalBuilder wal(kWalMagicLittleEndian, 0xa1b2c3d4u, 0xe5f60718u);
+  wal.append_plain_frame(2, 2, p2_committed, dk.value(), salt, 0x11u);
+  wal.append_plain_frame(2, 2, p2_torn, dk.value(), salt, 0x12u);
+
+  // Chop off the last 777 bytes to simulate a torn trailing frame mid-write.
+  wal.mutable_bytes().resize(wal.bytes().size() - 777);
+
+  auto res = WalReplayer::replay(wal.bytes(), dk.value());
+  WXDT_CHECK(res.ok());
+  WXDT_CHECK(res.value().index.torn_tail_frame);
+  WXDT_CHECK(res.value().index.truncated_tail);
+  WXDT_CHECK_EQ(res.value().commit_db_pages(), 2u);
+  WXDT_CHECK(res.value().pages.at(2) == p2_committed);
+}
+
+void test_broken_checksum_chain_non_fatal_truncation() {
+  const auto salt = make_test_salt(0x55u);
+  const auto raw_key = make_test_raw_key(0x66u);
+  auto dk = derive_key_from_raw(raw_key, salt);
+  WXDT_CHECK(dk.ok());
+
+  const auto p1_tx1 = make_synthetic_plain_page(1, 0x61u, 0, 2);
+  const auto p2_tx2_corrupt = make_synthetic_plain_page(2, 0x62u, 0, 2);
+  const auto p2_tx3_after = make_synthetic_plain_page(2, 0x63u, 0, 2);
+
+  SyntheticWalBuilder wal(kWalMagicBigEndian, 0x01020304u, 0x05060708u);
+  wal.append_plain_frame(1, 2, p1_tx1, dk.value(), salt, 0x21u);
+  const std::size_t tx2_off =
+      wal.append_plain_frame(2, 2, p2_tx2_corrupt, dk.value(), salt, 0x22u);
+  wal.append_plain_frame(2, 2, p2_tx3_after, dk.value(), salt, 0x23u);
+
+  // Flip 1 byte in Tx 2's encrypted page payload, breaking the cumulative checksum chain.
+  wal.mutable_bytes()[tx2_off + kWalFrameHeaderSize + 128] ^= 0x40u;
+
+  auto res = WalReplayer::replay(wal.bytes(), dk.value());
+  WXDT_CHECK(res.ok());
+  WXDT_CHECK(res.value().index.checksum_broken);
+  WXDT_CHECK(res.value().index.truncated_tail);
+  WXDT_CHECK_EQ(res.value().index.commit_count, 1u);
+  WXDT_CHECK_EQ(res.value().pages.size(), 1u);
+  WXDT_CHECK(res.value().pages.at(1) == p1_tx1);
+}
+
+void test_old_generation_salt_frames_discarded_and_mirror_truncates_db_pages() {
+  TempDir tmp("wxdt_wal_salt_");
+  const auto salt = make_test_salt(0x77u);
+  const auto raw_key = make_test_raw_key(0x88u);
+  auto dk = derive_key_from_raw(raw_key, salt);
+  WXDT_CHECK(dk.ok());
+
+  // Main DB initially has 3 pages.
+  std::vector<std::uint8_t> main_plain;
+  for (std::uint32_t p = 1; p <= 3; ++p) {
+    auto pg = make_synthetic_plain_page(p, static_cast<std::uint8_t>(0x10u + p), 0, 3);
+    main_plain.insert(main_plain.end(), pg.begin(), pg.end());
+  }
+  const std::vector<std::uint8_t> enc_main = encrypt_plain_db(main_plain, dk.value(), salt, 0x30u);
+
+  // WAL was reset to new generation (salt1=0xaaaabbbb, salt2=0xccccdddd):
+  // - Frame 0 commits page 2 and shrinks database page count from 3 -> 2!
+  // - Frame 1 is a residual frame from an older WAL generation (different salt1/salt2) that
+  //   would have written page 3 with commit size 3 -> must be discarded!
+  const auto p2_new = make_synthetic_plain_page(2, 0xeeu, 0, 2);
+  const auto p3_stale = make_synthetic_plain_page(3, 0xffu, 0, 3);
+
+  SyntheticWalBuilder wal(kWalMagicLittleEndian, 0xaaaabbbbu, 0xccccddddu, 12);
+  wal.append_plain_frame(2, 2, p2_new, dk.value(), salt, 0x41u);
+  const std::pair<std::uint32_t, std::uint32_t> stale_salts{0xaaaabbbau, 0x11112222u};
+  wal.append_plain_frame(3, 3, p3_stale, dk.value(), salt, 0x42u, &stale_salts);
+
+  auto replay_res = WalReplayer::replay(wal.bytes(), dk.value());
+  WXDT_CHECK(replay_res.ok());
+  WXDT_CHECK(replay_res.value().index.stopped_on_salt_mismatch);
+  WXDT_CHECK(!replay_res.value().index.truncated_tail);
+  WXDT_CHECK_EQ(replay_res.value().commit_db_pages(), 2u);
+  WXDT_CHECK_EQ(replay_res.value().pages.size(), 1u);
+
+  // Materialize full DB + WAL via MirrorWriter and verify:
+  // - Mirror file is truncated to 2 pages (8192 bytes), dropping page 3!
+  // - SQLite header [28..32) on Page 1 is updated to 2!
+  // - Page 2 equals p2_new!
+  const std::filesystem::path db_path = tmp.path() / "msg.db";
+  const std::filesystem::path wal_path = tmp.path() / "msg.db-wal";
+  const std::filesystem::path mirror_path = tmp.path() / "out" / "msg.plain.db";
+  write_raw_file(db_path, enc_main);
+  write_raw_file(wal_path, wal.bytes());
+
+  auto stats_res = MirrorWriter::materialize_full(db_path, dk.value(), mirror_path);
+  WXDT_CHECK(stats_res.ok());
+  WXDT_CHECK_EQ(stats_res.value().main_db_pages, 3u);
+  WXDT_CHECK_EQ(stats_res.value().commit_db_pages, 2u);
+  WXDT_CHECK_EQ(stats_res.value().output_pages, 2u);
+
+  auto mirror_bytes_res = read_shared_file_all(mirror_path);
+  WXDT_CHECK(mirror_bytes_res.ok());
+  const auto& mirror_bytes = mirror_bytes_res.value();
+  WXDT_CHECK_EQ(mirror_bytes.size(), 2 * CipherParams::kPageSize);
+  WXDT_CHECK_EQ(read_be32(mirror_bytes.data() + 28), 2u);
+  WXDT_CHECK(std::memcmp(mirror_bytes.data() + CipherParams::kPageSize,
+                         p2_new.data(),
+                         CipherParams::kPageSize) == 0);
+}
+
+}  // namespace
+
+void register_wal_tests() {
+  register_test("wal", "both_magic_endianness_multi_commit_and_uncommitted_tail",
+                test_both_magic_endianness_multi_commit_and_uncommitted_tail);
+  register_test("wal", "torn_tail_frame_non_fatal_truncation",
+                test_torn_tail_frame_non_fatal_truncation);
+  register_test("wal", "broken_checksum_chain_non_fatal_truncation",
+                test_broken_checksum_chain_non_fatal_truncation);
+  register_test("wal", "old_generation_salt_discarded_and_db_truncation",
+                test_old_generation_salt_frames_discarded_and_mirror_truncates_db_pages);
+}
+
+}  // namespace wxdt::test

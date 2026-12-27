@@ -1,0 +1,1066 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+
+#include "core/exporter.h"
+#include "core/http_server.h"
+#include "core/media.h"
+#include "sync_fixture.h"
+
+namespace wxdt::test {
+namespace {
+
+namespace fs = std::filesystem;
+using J = JsonValue;
+
+// --- Synthetic Media Payload Builders (Zero Real Data) ---
+
+Bytes make_synthetic_jpeg(std::uint16_t width = 64, std::uint16_t height = 48) {
+  Bytes b = {
+      0xFFu, 0xD8u,                                      // SOI
+      0xFFu, 0xE0u, 0x00u, 0x10u,                        // APP0 len=16
+      'J',   'F',   'I',   'F',   0x00u, 0x01u, 0x01u,   // JFIF 1.1
+      0x00u, 0x00u, 0x01u, 0x00u, 0x01u, 0x00u, 0x00u,
+      0xFFu, 0xC0u, 0x00u, 0x0Bu, 0x08u,                 // SOF0 len=11, 8-bit
+      static_cast<std::uint8_t>(height >> 8),
+      static_cast<std::uint8_t>(height & 0xFFu),
+      static_cast<std::uint8_t>(width >> 8),
+      static_cast<std::uint8_t>(width & 0xFFu),
+      0x01u, 0x01u, 0x11u, 0x00u,
+      0xFFu, 0xDAu, 0x00u, 0x08u, 0x01u, 0x01u, 0x00u,   // SOS len=8
+      0x00u, 0x3Fu, 0x00u,
+      0x7Au, 0x3Bu, 0x9Cu, 0x1Du,                        // synthetic scan bytes
+      0xFFu, 0xD9u                                       // EOI
+  };
+  return b;
+}
+
+Bytes make_synthetic_png(std::uint32_t width = 120, std::uint32_t height = 80, std::size_t idat_len = 8) {
+  Bytes b = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+  auto append_chunk = [&](const char type[4], const Bytes& payload) {
+    std::uint8_t len_be[4];
+    write_be32(len_be, static_cast<std::uint32_t>(payload.size()));
+    b.insert(b.end(), len_be, len_be + 4);
+    b.insert(b.end(), reinterpret_cast<const std::uint8_t*>(type),
+             reinterpret_cast<const std::uint8_t*>(type) + 4);
+    b.insert(b.end(), payload.begin(), payload.end());
+    const std::uint8_t dummy_crc[4] = {0x12u, 0x34u, 0x56u, 0x78u};
+    b.insert(b.end(), dummy_crc, dummy_crc + 4);
+  };
+
+  Bytes ihdr(13, 0);
+  write_be32(ihdr.data(), width);
+  write_be32(ihdr.data() + 4, height);
+  ihdr[8] = 8;   // bit depth
+  ihdr[9] = 2;   // RGB truecolor
+  ihdr[10] = 0;  // deflate
+  ihdr[11] = 0;  // filter
+  ihdr[12] = 0;  // non-interlaced
+  append_chunk("IHDR", ihdr);
+
+  Bytes idat(idat_len, 0x42u);
+  append_chunk("IDAT", idat);
+  append_chunk("IEND", {});
+  return b;
+}
+
+Bytes make_synthetic_gif(bool gif87 = false, std::uint16_t width = 32, std::uint16_t height = 16) {
+  const char* hdr = gif87 ? "GIF87a" : "GIF89a";
+  Bytes b(reinterpret_cast<const std::uint8_t*>(hdr),
+          reinterpret_cast<const std::uint8_t*>(hdr) + 6);
+  // Logical Screen Descriptor (7 bytes): width LE, height LE, packed=0 (no GCT), bg=0, aspect=0
+  b.push_back(static_cast<std::uint8_t>(width & 0xFFu));
+  b.push_back(static_cast<std::uint8_t>(width >> 8));
+  b.push_back(static_cast<std::uint8_t>(height & 0xFFu));
+  b.push_back(static_cast<std::uint8_t>(height >> 8));
+  b.push_back(0x00u);
+  b.push_back(0x00u);
+  b.push_back(0x00u);
+  // Minimal comment extension + trailer ';'
+  b.push_back(0x21u);
+  b.push_back(0xFEu);
+  b.push_back(0x00u);
+  b.push_back(0x3Bu);
+  return b;
+}
+
+Bytes make_synthetic_webp(std::uint32_t width = 200, std::uint32_t height = 100) {
+  // RIFF (4) + size (4) + WEBP (4) + VP8X (4) + chunk_size=10 (4) + flags(4) + (w-1:3) + (h-1:3) = 30 bytes
+  Bytes b(30, 0);
+  std::memcpy(b.data(), "RIFF", 4);
+  write_le32(b.data() + 4, 22u);  // 30 - 8
+  std::memcpy(b.data() + 8, "WEBP", 4);
+  std::memcpy(b.data() + 12, "VP8X", 4);
+  write_le32(b.data() + 16, 10u);
+  const std::uint32_t wm1 = width - 1;
+  const std::uint32_t hm1 = height - 1;
+  b[24] = static_cast<std::uint8_t>(wm1 & 0xFFu);
+  b[25] = static_cast<std::uint8_t>((wm1 >> 8) & 0xFFu);
+  b[26] = static_cast<std::uint8_t>((wm1 >> 16) & 0xFFu);
+  b[27] = static_cast<std::uint8_t>(hm1 & 0xFFu);
+  b[28] = static_cast<std::uint8_t>((hm1 >> 8) & 0xFFu);
+  b[29] = static_cast<std::uint8_t>((hm1 >> 16) & 0xFFu);
+  return b;
+}
+
+Bytes make_synthetic_bmp(std::int32_t width = 40, std::int32_t height = 30) {
+  // 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER + 16-byte pixel payload = 70 bytes
+  Bytes b(70, 0);
+  b[0] = 'B';
+  b[1] = 'M';
+  write_le32(b.data() + 2, 70u);   // bfSize
+  write_le32(b.data() + 10, 54u);  // bfOffBits
+  write_le32(b.data() + 14, 40u);  // biSize = BITMAPINFOHEADER
+  write_le32(b.data() + 18, static_cast<std::uint32_t>(width));
+  write_le32(b.data() + 22, static_cast<std::uint32_t>(height));
+  b[26] = 1;   // biPlanes = 1
+  b[28] = 24;  // biBitCount = 24
+  for (std::size_t i = 54; i < b.size(); ++i) {
+    b[i] = static_cast<std::uint8_t>(i);
+  }
+  return b;
+}
+
+Bytes xor_encode(const Bytes& src, std::uint8_t key) {
+  Bytes out(src.size());
+  for (std::size_t i = 0; i < src.size(); ++i) {
+    out[i] = static_cast<std::uint8_t>(src[i] ^ key);
+  }
+  return out;
+}
+
+void append_mp4_box(Bytes& dst, const char type[4], const Bytes& payload) {
+  std::uint8_t hdr[8];
+  write_be32(hdr, static_cast<std::uint32_t>(8 + payload.size()));
+  std::memcpy(hdr + 4, type, 4);
+  dst.insert(dst.end(), hdr, hdr + 8);
+  dst.insert(dst.end(), payload.begin(), payload.end());
+}
+
+Bytes make_synthetic_mp4(
+    std::uint32_t timescale = 1000,
+    std::uint32_t duration = 12500,
+    std::uint16_t width = 1920,
+    std::uint16_t height = 1080,
+    std::size_t mdat_before_moov_bytes = 0) {
+  Bytes file;
+  Bytes ftyp = {'i', 's', 'o', 'm', 0, 0, 2, 0, 'i', 's', 'o', 'm', 'm', 'p', '4', '2'};
+  append_mp4_box(file, "ftyp", ftyp);
+
+  if (mdat_before_moov_bytes > 0) {
+    Bytes mdat(mdat_before_moov_bytes, 0xAAu);
+    append_mp4_box(file, "mdat", mdat);
+  }
+
+  // mvhd v0 (100 bytes payload)
+  Bytes mvhd(100, 0);
+  mvhd[0] = 0;  // version 0
+  write_be32(mvhd.data() + 12, timescale);
+  write_be32(mvhd.data() + 16, duration);
+
+  // Audio trak with 0x0 tkhd (should be skipped in favor of video tkhd!)
+  Bytes audio_tkhd(84, 0);
+  Bytes audio_trak;
+  append_mp4_box(audio_trak, "tkhd", audio_tkhd);
+
+  // Video trak with width/height in 16.16 fixed point
+  Bytes video_tkhd(84, 0);
+  write_be32(video_tkhd.data() + 40, 0x00010000u);  // identity matrix a=1.0
+  write_be32(video_tkhd.data() + 56, 0x00010000u);  // identity matrix d=1.0
+  write_be32(video_tkhd.data() + 76, static_cast<std::uint32_t>(width) << 16);
+  write_be32(video_tkhd.data() + 80, static_cast<std::uint32_t>(height) << 16);
+  Bytes video_trak;
+  append_mp4_box(video_trak, "tkhd", video_tkhd);
+
+  Bytes moov;
+  append_mp4_box(moov, "mvhd", mvhd);
+  append_mp4_box(moov, "trak", audio_trak);
+  append_mp4_box(moov, "trak", video_trak);
+  append_mp4_box(file, "moov", moov);
+
+  if (mdat_before_moov_bytes == 0) {
+    Bytes mdat(32, 0x55u);
+    append_mp4_box(file, "mdat", mdat);
+  }
+  return file;
+}
+
+Bytes make_synthetic_wav_pcm(std::uint32_t sample_rate = 8000, std::uint32_t num_samples = 800) {
+  const std::uint32_t data_bytes = num_samples * 2;
+  Bytes wav(44 + data_bytes, 0);
+  std::memcpy(wav.data(), "RIFF", 4);
+  write_le32(wav.data() + 4, 36u + data_bytes);
+  std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
+  write_le32(wav.data() + 16, 16u);          // PCM fmt chunk size
+  wav[20] = 1;                               // PCM = 1
+  wav[22] = 1;                               // mono = 1
+  write_le32(wav.data() + 24, sample_rate);  // sample rate
+  write_le32(wav.data() + 28, sample_rate * 2);
+  wav[32] = 2;                               // block align
+  wav[34] = 16;                              // bits per sample
+  std::memcpy(wav.data() + 36, "data", 4);
+  write_le32(wav.data() + 40, data_bytes);
+  return wav;
+}
+
+struct ScopedEnv {
+  std::string name;
+  std::string old_val;
+  ScopedEnv(const char* key, const char* value) : name(key), old_val(get_env_utf8(key)) {
+    set(value);
+  }
+  ~ScopedEnv() { set(old_val.c_str()); }
+  void set(const char* val) const {
+#ifdef _WIN32
+    _putenv_s(name.c_str(), val);
+#else
+    if (val == nullptr || *val == '\0') {
+      unsetenv(name.c_str());
+    } else {
+      setenv(name.c_str(), val, 1);
+    }
+#endif
+  }
+};
+
+// --- Suite 1: p5_dat (.dat XOR round-trip, plaintext, corrupt/truncated, V4 AES, unknown) ---
+
+void test_dat_decoders() {
+  struct Case {
+    const char* label;
+    Bytes plain;
+    const char* mime;
+    std::int64_t w;
+    std::int64_t h;
+  };
+  const std::vector<Case> formats = {
+      {"jpeg", make_synthetic_jpeg(64, 48), "image/jpeg", 64, 48},
+      {"png", make_synthetic_png(120, 80), "image/png", 120, 80},
+      {"gif89a", make_synthetic_gif(false, 32, 16), "image/gif", 32, 16},
+      {"gif87a", make_synthetic_gif(true, 24, 12), "image/gif", 24, 12},
+      {"webp", make_synthetic_webp(200, 100), "image/webp", 200, 100},
+      {"bmp", make_synthetic_bmp(40, 30), "image/bmp", 40, 30},
+  };
+
+  for (const auto& c : formats) {
+    // 1) Plaintext passthrough (xor_key == 0x00)
+    auto plain_res = decode_dat_image(c.plain);
+    WXDT_CHECK_MSG(plain_res.probe.state == "available",
+                   std::string(c.label) + ": " + plain_res.probe.detail);
+    WXDT_CHECK(!plain_res.probe.needs_xor && plain_res.probe.xor_key == 0);
+    WXDT_CHECK_EQ(plain_res.probe.mime, std::string(c.mime));
+    WXDT_CHECK(plain_res.probe.width == c.w && plain_res.probe.height == c.h);
+    WXDT_CHECK(plain_res.bytes == c.plain);
+
+    // 2) Single-byte XOR round-trip across multiple keys
+    for (std::uint8_t k : {std::uint8_t(0x5Au), std::uint8_t(0xA3u), std::uint8_t(0xFFu)}) {
+      const Bytes xored = xor_encode(c.plain, k);
+      auto dec = decode_dat_image(xored);
+      WXDT_CHECK_MSG(dec.probe.state == "available",
+                     std::string(c.label) + ": " + dec.probe.detail);
+      WXDT_CHECK(dec.probe.needs_xor && dec.probe.xor_key == k);
+      WXDT_CHECK_EQ(dec.probe.mime, std::string(c.mime));
+      WXDT_CHECK(dec.probe.width == c.w && dec.probe.height == c.h);
+      WXDT_CHECK(dec.bytes == c.plain);
+
+      // 3) Explicit wrong XOR key -> decode_failed
+      auto wrong = decode_dat_image_with_xor(xored, static_cast<std::uint8_t>(k ^ 0x11u));
+      WXDT_CHECK_EQ(wrong.probe.state, std::string("decode_failed"));
+      WXDT_CHECK(wrong.bytes.empty());
+
+      // 4) Corrupted body XOR (header uses k, tail/body uses different XOR) -> decode_failed
+      Bytes mixed = xored;
+      for (std::size_t i = mixed.size() / 2; i < mixed.size(); ++i) {
+        mixed[i] ^= 0x3Cu;
+      }
+      auto mixed_dec = decode_dat_image(mixed);
+      WXDT_CHECK_EQ(mixed_dec.probe.state, std::string("decode_failed"));
+
+      // 5) Truncated .dat -> decode_failed
+      const Bytes truncated(xored.begin(),
+                            xored.begin() + static_cast<std::ptrdiff_t>(xored.size() - 3));
+      auto trunc_dec = decode_dat_image(truncated);
+      WXDT_CHECK_EQ(trunc_dec.probe.state, std::string("decode_failed"));
+    }
+  }
+
+  // 6) Empty buffer -> decode_failed
+  WXDT_CHECK_EQ(decode_dat_image({}).probe.state, std::string("decode_failed"));
+
+  // 7) Suspected V4 AES encrypted .dat headers -> key_missing (never guesses key!)
+  for (const char* ver : {"1", "2", "4"}) {
+    Bytes v4 = {0x07u, 0x08u, 'V', static_cast<std::uint8_t>(ver[0]), 0x08u, 0x07u};
+    v4.resize(64, 0x9Eu);
+    auto res = decode_dat_image(v4);
+    WXDT_CHECK_EQ(res.probe.state, std::string("key_missing"));
+    WXDT_CHECK(res.bytes.empty());
+  }
+
+  // 8) Unknown / unsupported binary formats -> unsupported
+  for (const Bytes& unk : std::vector<Bytes>{
+           {'w', 'x', 'g', 'f', 0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u},
+           {0xDEu, 0xADu, 0xBEu, 0xEFu, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u},
+           {'U', 'N', 'K', 'N', 'O', 'W', 'N', '_', 'B', 'L', 'O', 'B'}}) {
+    auto res = decode_dat_image(unk);
+    WXDT_CHECK_EQ(res.probe.state, std::string("unsupported"));
+    WXDT_CHECK(res.bytes.empty());
+  }
+}
+
+// --- Suite 2: p5_formats (SILK/AMR recognition, no-ffmpeg fallback, MP4 boxes & malformed) ---
+
+void test_voice_and_mp4() {
+  // 1) SILK & AMR header detection
+  {
+    const std::string silk_std = "#!SILK_V3\x02\x00synthetic";
+    auto p1 = probe_voice_header({reinterpret_cast<const std::uint8_t*>(silk_std.data()), silk_std.size()});
+    WXDT_CHECK(p1.recognized && p1.is_silk && !p1.has_wechat_stx_prefix && p1.mime == "audio/silk");
+
+    const std::string silk_wx("\x02#!SILK_V3\x02\x00synthetic", 21);
+    auto p2 = probe_voice_header({reinterpret_cast<const std::uint8_t*>(silk_wx.data()), silk_wx.size()});
+    WXDT_CHECK(p2.recognized && p2.is_silk && p2.has_wechat_stx_prefix && p2.mime == "audio/silk");
+
+    const std::string amr_nb = "#!AMR\n\x3c\x00\x01\x02";
+    auto p3 = probe_voice_header({reinterpret_cast<const std::uint8_t*>(amr_nb.data()), amr_nb.size()});
+    WXDT_CHECK(p3.recognized && p3.is_amr && p3.mime == "audio/amr");
+
+    const std::string amr_wb = "#!AMR-WB\n\x3c\x00\x01";
+    auto p4 = probe_voice_header({reinterpret_cast<const std::uint8_t*>(amr_wb.data()), amr_wb.size()});
+    WXDT_CHECK(p4.recognized && p4.is_amr && p4.mime == "audio/amr");
+
+    const std::string junk = "NOT_AUDIO_DATA";
+    auto p5 = probe_voice_header({reinterpret_cast<const std::uint8_t*>(junk.data()), junk.size()});
+    WXDT_CHECK(!p5.recognized);
+  }
+
+  // 2) Simulated missing ffmpeg degradation & optional real ffmpeg transcoding
+  TempDir tmp("wxdt_p5_fmt_");
+  const fs::path wav_in = tmp.path() / "sample.wav";
+  write_raw_file(wav_in, make_synthetic_wav_pcm(8000, 400));
+  {
+    ScopedEnv disable_ff("WXDT_DISABLE_FFMPEG", "1");
+    WXDT_CHECK(!is_ffmpeg_available());
+    auto degraded_ogg = transcode_voice_ffmpeg(wav_in, VoiceTranscodeFormat::OggOpus, tmp.path());
+    WXDT_CHECK(!degraded_ogg.ok() && degraded_ogg.error().code == ErrorCode::UnsupportedFormat);
+    auto degraded_wav = transcode_voice_ffmpeg(wav_in, VoiceTranscodeFormat::Wav, tmp.path());
+    WXDT_CHECK(!degraded_wav.ok() && degraded_wav.error().code == ErrorCode::UnsupportedFormat);
+  }
+  {
+    ScopedEnv bad_ff("WXDT_FFMPEG_PATH", "/nonexistent_wxdt_dir/no_such_ffmpeg");
+    WXDT_CHECK(!is_ffmpeg_available());
+    auto degraded = transcode_voice_ffmpeg(wav_in, VoiceTranscodeFormat::Wav, tmp.path());
+    WXDT_CHECK(!degraded.ok());
+  }
+  if (is_ffmpeg_available()) {
+    auto ogg_res = transcode_voice_ffmpeg(wav_in, VoiceTranscodeFormat::OggOpus, tmp.path());
+    WXDT_CHECK_MSG(ogg_res.ok(), ogg_res.error().message);
+    WXDT_CHECK(ogg_res.value().size() >= 4 &&
+               std::memcmp(ogg_res.value().data(), "OggS", 4) == 0);
+
+    auto wav_res = transcode_voice_ffmpeg(wav_in, VoiceTranscodeFormat::Wav, tmp.path());
+    WXDT_CHECK_MSG(wav_res.ok(), wav_res.error().message);
+    WXDT_CHECK(wav_res.value().size() >= 12 &&
+               std::memcmp(wav_res.value().data(), "RIFF", 4) == 0 &&
+               std::memcmp(wav_res.value().data() + 8, "WAVE", 4) == 0);
+  }
+
+  // 3) MP4 box parsing (in-memory & trailing-moov hopping on disk)
+  {
+    const Bytes mp4 = make_synthetic_mp4(1000, 12500, 1920, 1080);
+    const Mp4ProbeResult parsed = parse_mp4_boxes(mp4);
+    WXDT_CHECK(parsed.is_mp4 && parsed.mime == "video/mp4");
+    WXDT_CHECK(parsed.duration_ms == 12500);
+    WXDT_CHECK(parsed.width == 1920 && parsed.height == 1080);
+
+    // Non-faststart MP4 with 128 KiB mdat before moov (exceeds 64 KiB head window!)
+    const Bytes trailing_moov_mp4 = make_synthetic_mp4(600, 9300, 720, 1280, 130 * 1024);
+    const fs::path mp4_file = tmp.path() / "trailing_moov.mp4";
+    write_raw_file(mp4_file, trailing_moov_mp4);
+    const Mp4ProbeResult hopped = probe_mp4_file(mp4_file, trailing_moov_mp4.size());
+    WXDT_CHECK(hopped.is_mp4 && hopped.duration_ms == 15500);
+    WXDT_CHECK(hopped.width == 720 && hopped.height == 1280);
+  }
+
+  // 4) Malformed / adversarial MP4 boxes must never crash or read out of bounds
+  {
+    // Box size < 8 (size = 3)
+    const Bytes bad_small = {0, 0, 0, 3, 'f', 't', 'y', 'p', 0, 0, 0, 0};
+    WXDT_CHECK(!parse_mp4_boxes(bad_small).is_mp4);
+
+    // Box size = 0xFFFFFFFF exceeding buffer
+    const Bytes bad_huge = {
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 'm', 'o', 'o', 'v',
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 'm', 'v', 'h', 'd', 0, 0, 0};
+    const auto p_huge = parse_mp4_boxes(bad_huge);
+    WXDT_CHECK(p_huge.is_mp4 && !p_huge.duration_ms.has_value());
+
+    // 64-bit largesize overflow (size == 1, largesize == UINT64_MAX) and largesize < 16
+    const Bytes bad_large64 = {
+        0, 0, 0, 1, 'm', 'o', 'o', 'v',
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
+    (void)parse_mp4_boxes(bad_large64);
+
+    const Bytes bad_large_small = {
+        0, 0, 0, 1, 'f', 't', 'y', 'p', 0, 0, 0, 0, 0, 0, 0, 8};
+    WXDT_CHECK(!parse_mp4_boxes(bad_large_small).is_mp4);
+
+    // mvhd with timescale == 0 (must not divide by zero!)
+    const Bytes zero_ts = make_synthetic_mp4(0, 5000, 320, 240);
+    const auto p_zero = parse_mp4_boxes(zero_ts);
+    WXDT_CHECK(p_zero.is_mp4 && !p_zero.duration_ms.has_value() && p_zero.width == 320);
+
+    // Deeply nested moov bomb (20 levels)
+    Bytes nested = {0, 0, 0, 8, 'm', 'v', 'h', 'd'};
+    for (int d = 0; d < 20; ++d) {
+      Bytes wrap;
+      append_mp4_box(wrap, "moov", nested);
+      nested = std::move(wrap);
+    }
+    (void)parse_mp4_boxes(nested);
+  }
+}
+
+// --- Suite 3: p5_state (Path traversal, symlink escape, state machine & media.updated events) ---
+
+void test_state_machine_and_path_security() {
+  Fixture f;
+  f.import_key();
+  const fs::path acct_root = f.root / account;
+  const fs::path outside_secret = f.base / "outside_secret.png";
+  const Bytes secret_png = make_synthetic_png(16, 16);
+  write_raw_file(outside_secret, secret_png);
+
+  // 1) Direct unit tests for lexical path traversal & symlink escape rejection
+  for (const char* bad_ref : {
+           "../outside_secret.png",
+           "msg/attach/../../../outside_secret.png",
+           "..\\outside_secret.png",
+           "/etc/passwd",
+           "\\Windows\\System32\\drivers\\etc\\hosts",
+           "C:\\secret.png",
+           "msg/attach/pic.dat:$DATA",
+           "msg/attach/CON.dat",
+           ""}) {
+    auto r = resolve_account_media_path(acct_root, bad_ref);
+    WXDT_CHECK_MSG(!r.ok(), bad_ref);
+  }
+
+  std::error_code ec;
+  fs::create_directories(acct_root / "msg" / "attach", ec);
+#ifndef _WIN32
+  const fs::path escape_file_link = acct_root / "msg" / "attach" / "escape_link.png";
+  const fs::path escape_dir_link = acct_root / "msg" / "attach" / "escape_dir";
+  const fs::path dangling_escape_link = acct_root / "msg" / "attach" / "dangling_escape.png";
+  fs::create_symlink(outside_secret, escape_file_link, ec);
+  WXDT_CHECK(!ec);
+  fs::create_directory_symlink(f.base, escape_dir_link, ec);
+  WXDT_CHECK(!ec);
+  fs::create_symlink(f.base / "does_not_exist_outside.png", dangling_escape_link, ec);
+  WXDT_CHECK(!ec);
+
+  auto sym1 = resolve_account_media_path(acct_root, "msg/attach/escape_link.png");
+  WXDT_CHECK(!sym1.ok() && sym1.error().code == ErrorCode::PermissionDenied);
+  auto sym2 = resolve_account_media_path(acct_root, "msg/attach/escape_dir/outside_secret.png");
+  WXDT_CHECK(!sym2.ok() && sym2.error().code == ErrorCode::PermissionDenied);
+  auto sym3 = resolve_account_media_path(acct_root, "msg/attach/dangling_escape.png");
+  WXDT_CHECK(!sym3.ok() && sym3.error().code == ErrorCode::PermissionDenied);
+#endif
+
+  // 2) State machine transitions across syncs + media.updated event generation:
+  //    - server_id 201: missing -> thumbnail_only -> available -> thumbnail_only -> missing
+  //    - server_id 202: missing -> available -> missing
+  //    - server_id 203: "../outside_secret.png" traversal attempt -> stays missing, local_path==""
+  //    - server_id 204: symlink escape attempt -> stays missing, local_path==""
+  f.initial += f.insert +
+      "(10,201,3,201,0,NULL,NULL,0,'<msg><img path=\"msg/attach/staged.dat\"/></msg>',NULL),"
+      "(11,202,3,202,0,NULL,NULL,0,'<msg><img md5=\"aabbccddeeff00112233445566778899\"/></msg>',NULL),"
+      "(12,203,3,203,0,NULL,NULL,0,'<msg><img path=\"../outside_secret.png\"/></msg>',NULL),"
+      "(13,204,3,204,0,NULL,NULL,0,'<msg><img path=\"msg/attach/escape_link.png\"/></msg>',NULL);";
+  f.publish(f.shard0, f.initial, 3);
+
+  // Sync 1: no valid media files on disk yet -> all 4 are `missing`
+  f.sync(true);
+  const std::string uid_201 = compute_msg_uid_by_server_id(account, room, 201);
+  const std::string uid_202 = compute_msg_uid_by_server_id(account, room, 202);
+  const std::string uid_203 = compute_msg_uid_by_server_id(account, room, 203);
+  const std::string uid_204 = compute_msg_uid_by_server_id(account, room, 204);
+
+  std::int64_t cursor_mark = 0;
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    for (const auto& uid : {uid_201, uid_202, uid_203, uid_204}) {
+      auto rows = checked(store.list_message_media(account, uid));
+      WXDT_CHECK(rows.size() == 1);
+      WXDT_CHECK_EQ(rows[0].state, std::string("missing"));
+      WXDT_CHECK(rows[0].local_path.empty());
+    }
+    cursor_mark = checked(event_range(store.db())).last;
+  }
+
+  // Sync 2 (incremental): thumbnail appears for 201, and full image appears for 202!
+  const Bytes thumb_png = xor_encode(make_synthetic_png(32, 32), 0x4Bu);
+  const Bytes full_jpg = xor_encode(make_synthetic_jpeg(160, 120), 0x7Eu);
+  write_raw_file(acct_root / "msg" / "attach" / "staged_t.dat", thumb_png);
+  write_raw_file(acct_root / "msg" / "attach" / "sub" / "aabbccddeeff00112233445566778899.dat", full_jpg);
+
+  f.sync(false);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    auto m201 = checked(store.list_message_media(account, uid_201));
+    WXDT_CHECK(m201.size() == 2);
+    WXDT_CHECK(m201[0].variant == "original" && m201[0].state == "thumbnail_only");
+    WXDT_CHECK(m201[1].variant == "thumbnail" && m201[1].state == "available" &&
+               m201[1].mime == "image/png" && m201[1].width == 32 && m201[1].height == 32);
+
+    auto m202 = checked(store.list_message_media(account, uid_202));
+    WXDT_CHECK(m202.size() == 1);
+    WXDT_CHECK(m202[0].state == "available" && m202[0].mime == "image/jpeg" &&
+               m202[0].width == 160 && m202[0].height == 120);
+
+    auto evts = checked(read_events(store.db(), cursor_mark));
+    WXDT_CHECK(evts.size() == 3);
+    for (const auto& ev : evts) {
+      WXDT_CHECK_EQ(ev.type, std::string("media.updated"));
+    }
+    cursor_mark = evts.back().cursor;
+  }
+
+  // Idempotent Sync 2b (no changes on disk) -> zero new events!
+  f.sync(false);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    WXDT_CHECK_EQ(checked(event_range(store.db())).last, cursor_mark);
+  }
+
+  // Sync 3 (incremental): original appears for 201 (`thumbnail_only -> available`),
+  // and 202's file disappears (`available -> missing`)!
+  write_raw_file(acct_root / "msg" / "attach" / "staged.dat", full_jpg);
+  fs::remove(acct_root / "msg" / "attach" / "sub" / "aabbccddeeff00112233445566778899.dat", ec);
+
+  f.sync(false);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    auto m201 = checked(store.list_message_media(account, uid_201));
+    WXDT_CHECK(m201.size() == 2 && m201[0].state == "available" && m201[0].mime == "image/jpeg");
+
+    auto m202 = checked(store.list_message_media(account, uid_202));
+    WXDT_CHECK(m202.size() == 1 && m202[0].state == "missing" && m202[0].local_path.empty());
+
+    auto evts = checked(read_events(store.db(), cursor_mark));
+    WXDT_CHECK(evts.size() == 2);
+    bool saw_to_avail = false;
+    bool saw_to_missing = false;
+    for (const auto& ev : evts) {
+      WXDT_CHECK_EQ(ev.type, std::string("media.updated"));
+      const auto data = checked(parse_json(ev.data));
+      const auto* pl = data.get("payload");
+      WXDT_CHECK(pl && pl->is_object());
+      const std::string prev = pl->get("prev_state")->as_string();
+      const std::string cur = pl->get("state")->as_string();
+      if (prev == "thumbnail_only" && cur == "available") saw_to_avail = true;
+      if (prev == "available" && cur == "missing") saw_to_missing = true;
+    }
+    WXDT_CHECK(saw_to_avail && saw_to_missing);
+    cursor_mark = evts.back().cursor;
+  }
+
+  // A full rescan must find both siblings even without a previously cached thumbnail path.
+  f.sync(true);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    const auto rows = checked(store.list_message_media(account, uid_201));
+    WXDT_CHECK(rows.size() == 2 && rows[0].state == "available" &&
+               rows[1].state == "available" && rows[1].local_path == "msg/attach/staged_t.dat");
+    WXDT_CHECK(checked(read_events(store.db(), cursor_mark)).empty());
+  }
+
+  // Losing the original leaves the thumbnail usable. Losing both marks both missing.
+  WXDT_CHECK(fs::remove(acct_root / "msg" / "attach" / "staged.dat"));
+  f.sync(false);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    const auto rows = checked(store.list_message_media(account, uid_201));
+    WXDT_CHECK(rows.size() == 2 && rows[0].state == "thumbnail_only" && rows[1].state == "available");
+  }
+  WXDT_CHECK(fs::remove(acct_root / "msg" / "attach" / "staged_t.dat"));
+  f.sync(false);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    const auto rows = checked(store.list_message_media(account, uid_201));
+    WXDT_CHECK(rows.size() == 2 && rows[0].state == "missing" && rows[1].state == "missing");
+    const auto events = checked(read_events(store.db(), cursor_mark));
+    WXDT_CHECK(events.size() == 3);
+    for (const auto& event : events) WXDT_CHECK_EQ(event.type, std::string("media.updated"));
+  }
+}
+
+// --- Suite 4: p5_rest (GET/HEAD /api/v1/media/{id}: 200, Range/206/416, ETag/304, 401, 404/409) ---
+
+#ifdef _WIN32
+using RawSocket = SOCKET;
+constexpr RawSocket kInvalidSock = INVALID_SOCKET;
+void close_raw_sock(RawSocket s) { closesocket(s); }
+#else
+using RawSocket = int;
+constexpr RawSocket kInvalidSock = -1;
+void close_raw_sock(RawSocket s) { ::close(s); }
+#endif
+
+struct RawHttpResp {
+  int status = 0;
+  std::string raw_headers;
+  std::map<std::string, std::string> headers;
+  std::string body;
+};
+
+class MediaHttpClient {
+ public:
+  explicit MediaHttpClient(std::uint16_t port)
+      : host_("127.0.0.1:" + std::to_string(port)) {
+    fd_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    WXDT_CHECK(fd_ != kInvalidSock);
+#ifdef _WIN32
+    DWORD tv = 5000;
+#else
+    timeval tv{5, 0};
+#endif
+    for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+      WXDT_CHECK(setsockopt(fd_, SOL_SOCKET, opt, reinterpret_cast<const char*>(&tv), sizeof(tv)) == 0);
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    WXDT_CHECK(::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  }
+
+  ~MediaHttpClient() {
+    if (fd_ != kInvalidSock) close_raw_sock(fd_);
+  }
+
+  RawHttpResp request(
+      const std::string& method,
+      const std::string& target,
+      const std::string& bearer_token = {},
+      const std::vector<std::pair<std::string, std::string>>& extra_headers = {}) {
+    std::string req = method + " " + target + " HTTP/1.1\r\nHost: " + host_ + "\r\n";
+    if (!bearer_token.empty()) {
+      req += "Authorization: Bearer " + bearer_token + "\r\n";
+    }
+    for (const auto& [k, v] : extra_headers) {
+      req += k + ": " + v + "\r\n";
+    }
+    req += "\r\n";
+#ifdef _WIN32
+    constexpr int flags = 0;
+#else
+    constexpr int flags = MSG_NOSIGNAL;
+#endif
+    WXDT_CHECK(::send(fd_, req.data(), static_cast<int>(req.size()), flags) ==
+               static_cast<int>(req.size()));
+
+    while (buf_.find("\r\n\r\n") == std::string::npos) {
+      recv_more();
+    }
+    const std::size_t hdr_end = buf_.find("\r\n\r\n");
+    RawHttpResp resp;
+    resp.raw_headers = buf_.substr(0, hdr_end);
+    buf_.erase(0, hdr_end + 4);
+
+    std::istringstream iss(resp.raw_headers);
+    std::string status_line;
+    WXDT_CHECK(static_cast<bool>(std::getline(iss, status_line)));
+    if (!status_line.empty() && status_line.back() == '\r') status_line.pop_back();
+    WXDT_CHECK(status_line.size() >= 12 && status_line.substr(0, 9) == "HTTP/1.1 ");
+    resp.status = std::stoi(status_line.substr(9, 3));
+
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      const auto sep = line.find(':');
+      if (sep == std::string::npos) continue;
+      std::string name = line.substr(0, sep);
+      for (char& c : name) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+      }
+      std::string val = line.substr(sep + 1);
+      while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(0, 1);
+      resp.headers[name] = val;
+    }
+
+    if (method != "HEAD" && resp.status != 304 && resp.headers.count("content-length") > 0) {
+      const std::size_t clen = static_cast<std::size_t>(std::stoull(resp.headers["content-length"]));
+      while (buf_.size() < clen) {
+        recv_more();
+      }
+      resp.body = buf_.substr(0, clen);
+      buf_.erase(0, clen);
+    }
+    return resp;
+  }
+
+ private:
+  void recv_more() {
+    char tmp[8192];
+    const auto n = ::recv(fd_, tmp, sizeof(tmp), 0);
+    WXDT_CHECK(n > 0);
+    buf_.append(tmp, static_cast<std::size_t>(n));
+  }
+
+  RawSocket fd_ = kInvalidSock;
+  std::string host_;
+  std::string buf_;
+};
+
+void test_rest_media_and_cli_export() {
+  ScopedEnv disable_ff("WXDT_DISABLE_FFMPEG", "1");
+
+  Fixture f;
+  f.import_key();
+  const fs::path acct_root = f.root / account;
+
+  // Prepare synthetic media files across all categories & states:
+  const Bytes orig_png = make_synthetic_png(96, 64, 32);
+  const Bytes large_png = make_synthetic_png(128, 128, 96 * 1024);
+  const Bytes thumb_jpg = make_synthetic_jpeg(40, 30);
+  const Bytes v4_aes_dat = {
+      0x07u, 0x08u, 'V', '2', 0x08u, 0x07u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu};
+  const Bytes broken_dat = {
+      static_cast<std::uint8_t>(0x89u ^ 0x22u), static_cast<std::uint8_t>(0x50u ^ 0x22u),
+      static_cast<std::uint8_t>(0x4Eu ^ 0x22u), static_cast<std::uint8_t>(0x47u ^ 0x22u),
+      static_cast<std::uint8_t>(0x0Du ^ 0x22u), static_cast<std::uint8_t>(0x0Au ^ 0x22u),
+      static_cast<std::uint8_t>(0x1Au ^ 0x22u), static_cast<std::uint8_t>(0x0Au ^ 0x22u),
+      0x00u, 0x01u, 0x02u};  // Truncated XOR PNG
+  const Bytes silk_voice = {'\x02', '#', '!', 'S', 'I', 'L', 'K', '_', 'V', '3', 0x11u, 0x22u};
+  const Bytes mp4_video = make_synthetic_mp4(1000, 7500, 640, 360);
+
+  write_raw_file(acct_root / "msg" / "attach" / "good_pic.dat", xor_encode(orig_png, 0x6Du));
+  write_raw_file(acct_root / "msg" / "attach" / "big_pic.dat", xor_encode(large_png, 0x3Au));
+  write_raw_file(acct_root / "msg" / "attach" / "thumbonly_t.dat", xor_encode(thumb_jpg, 0x19u));
+  write_raw_file(acct_root / "msg" / "attach" / "locked_v4.dat", v4_aes_dat);
+  write_raw_file(acct_root / "msg" / "attach" / "broken.dat", broken_dat);
+  write_raw_file(acct_root / "msg" / "voice" / "clip.silk", silk_voice);
+  write_raw_file(acct_root / "msg" / "video" / "demo.mp4", mp4_video);
+
+  f.initial += f.insert +
+      "(20,301,3,301,0,NULL,NULL,0,'<msg><img path=\"msg/attach/good_pic.dat\"/></msg>',NULL),"
+      "(21,302,3,302,0,NULL,NULL,0,'<msg><img path=\"msg/attach/big_pic.dat\"/></msg>',NULL),"
+      "(22,303,3,303,0,NULL,NULL,0,'<msg><img path=\"msg/attach/thumbonly.dat\"/></msg>',NULL),"
+      "(23,304,3,304,0,NULL,NULL,0,'<msg><img path=\"msg/attach/does_not_exist.dat\"/></msg>',NULL),"
+      "(24,305,3,305,0,NULL,NULL,0,'<msg><img path=\"msg/attach/locked_v4.dat\"/></msg>',NULL),"
+      "(25,306,3,306,0,NULL,NULL,0,'<msg><img path=\"msg/attach/broken.dat\"/></msg>',NULL),"
+      "(26,307,34,307,0,NULL,NULL,0,'<msg><voicemsg voicelength=\"3800\" path=\"msg/voice/clip.silk\"/></msg>',NULL),"
+      "(27,308,43,308,0,NULL,NULL,0,'<msg><videomsg path=\"msg/video/demo.mp4\"/></msg>',NULL);";
+  f.publish(f.shard0, f.initial, 3);
+  f.sync(true);
+
+  auto get_mid = [&](int svr_id, const char* kind, const char* variant = "original") {
+    return compute_media_id(account, compute_msg_uid_by_server_id(account, room, svr_id),
+                            kind, variant);
+  };
+  const std::string mid_good = get_mid(301, "image");
+  const std::string mid_big = get_mid(302, "image");
+  const std::string mid_thumb_orig = get_mid(303, "image", "original");
+  const std::string mid_thumb_var = get_mid(303, "image", "thumbnail");
+  const std::string mid_missing = get_mid(304, "image");
+  const std::string mid_locked = get_mid(305, "image");
+  const std::string mid_broken = get_mid(306, "image");
+  const std::string mid_voice = get_mid(307, "voice");
+  const std::string mid_video = get_mid(308, "video");
+
+  // --- Part A: REST /api/v1/media/{id} ---
+  WatchOptions wopts;
+  wopts.sync = {f.root, f.out, f.keys};
+  wopts.poll = std::chrono::milliseconds(500);
+  Watcher watcher(wopts);
+  WXDT_CHECK(watcher.prepare());
+  HttpOptions hopts;
+  hopts.token_file = f.base / "serve.token";
+  HttpServer server(watcher, hopts);
+  const std::uint16_t port = checked(server.start());
+  const auto tok_bytes = checked(read_shared_file_all(hopts.token_file));
+  const std::string token(tok_bytes.begin(), tok_bytes.end() - 1);
+
+  MediaHttpClient client(port);
+
+  // 1) 401 Unauthorized (missing token, bad token, query token, HEAD without token)
+  WXDT_CHECK_EQ(client.request("GET", "/api/v1/media/" + mid_good).status, 401);
+  WXDT_CHECK_EQ(client.request("GET", "/api/v1/media/" + mid_good, std::string(64, '0')).status, 401);
+  WXDT_CHECK_EQ(client.request("GET", "/api/v1/media/" + mid_good + "?token=" + token, token).status, 401);
+  const auto head_401 = client.request("HEAD", "/api/v1/media/" + mid_good);
+  WXDT_CHECK(head_401.status == 401 && head_401.body.empty());
+
+  // 2) 200 OK full fetch on XOR .dat -> decoded PNG bytes + real image/png MIME + private cache
+  const auto r200 = client.request("GET", "/api/v1/media/" + mid_good, token);
+  WXDT_CHECK_EQ(r200.status, 200);
+  WXDT_CHECK_EQ(r200.headers.at("content-type"), std::string("image/png"));
+  WXDT_CHECK_EQ(r200.headers.at("accept-ranges"), std::string("bytes"));
+  WXDT_CHECK_EQ(r200.headers.at("x-content-type-options"), std::string("nosniff"));
+  WXDT_CHECK(r200.headers.count("etag") > 0 && !r200.headers.at("etag").empty());
+  const std::string etag = r200.headers.at("etag");
+  const Bytes served_png(r200.body.begin(), r200.body.end());
+  WXDT_CHECK(served_png == orig_png);
+
+  // Verify decoded cache file exists in <cache>/media_cache/<content_hash> with 0600 permissions!
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    auto rec = checked(store.get_media_by_id(mid_good));
+    WXDT_CHECK(rec.has_value());
+    const fs::path cached_path = f.out / "media_cache" / utf8_to_path(rec->content_hash);
+    WXDT_CHECK(fs::exists(cached_path));
+    WXDT_CHECK(verify_private_permissions(f.out / "media_cache", true).ok());
+    WXDT_CHECK(verify_private_permissions(cached_path, false).ok());
+  }
+
+  // 3) ETag / If-None-Match -> 304 Not Modified (exact, weak W/, wildcard *)
+  for (const std::string& inm : {etag, "W/" + etag, "\"other\", " + etag, std::string("*")}) {
+    const auto r304 = client.request("GET", "/api/v1/media/" + mid_good, token,
+                                     {{"If-None-Match", inm}});
+    WXDT_CHECK_EQ(r304.status, 304);
+    WXDT_CHECK(r304.body.empty());
+    WXDT_CHECK_EQ(r304.headers.at("etag"), etag);
+  }
+
+  // 4) HEAD -> 200 OK with exact Content-Length, MIME, ETag, and zero body bytes
+  const auto r_head = client.request("HEAD", "/api/v1/media/" + mid_good, token);
+  WXDT_CHECK_EQ(r_head.status, 200);
+  WXDT_CHECK(r_head.body.empty());
+  WXDT_CHECK_EQ(r_head.headers.at("content-type"), std::string("image/png"));
+  WXDT_CHECK_EQ(std::stoull(r_head.headers.at("content-length")), orig_png.size());
+  WXDT_CHECK_EQ(r_head.headers.at("etag"), etag);
+
+  // 5) Range requests (206 Partial Content: prefix, open-ended, suffix) & 416 Range Not Satisfiable
+  {
+    const auto p1 = client.request("GET", "/api/v1/media/" + mid_good, token,
+                                   {{"Range", "bytes=0-7"}});
+    WXDT_CHECK_EQ(p1.status, 206);
+    WXDT_CHECK_EQ(p1.headers.at("content-range"),
+                  "bytes 0-7/" + std::to_string(orig_png.size()));
+    WXDT_CHECK(Bytes(p1.body.begin(), p1.body.end()) ==
+               Bytes(orig_png.begin(), orig_png.begin() + 8));
+
+    const auto p2 = client.request("GET", "/api/v1/media/" + mid_good, token,
+                                   {{"Range", "bytes=10-"}});
+    WXDT_CHECK_EQ(p2.status, 206);
+    WXDT_CHECK(Bytes(p2.body.begin(), p2.body.end()) ==
+               Bytes(orig_png.begin() + 10, orig_png.end()));
+
+    const auto p3 = client.request("GET", "/api/v1/media/" + mid_good, token,
+                                   {{"Range", "bytes=-12"}});
+    WXDT_CHECK_EQ(p3.status, 206);
+    WXDT_CHECK(Bytes(p3.body.begin(), p3.body.end()) ==
+               Bytes(orig_png.end() - 12, orig_png.end()));
+
+    for (const char* bad_rng : {"bytes=99999-100000", "bytes=20-10", "bytes=-0", "items=0-5"}) {
+      const auto r416 = client.request("GET", "/api/v1/media/" + mid_good, token,
+                                       {{"Range", bad_rng}});
+      WXDT_CHECK_EQ(r416.status, 416);
+      WXDT_CHECK_EQ(r416.headers.at("content-range"),
+                    "bytes */" + std::to_string(orig_png.size()));
+      const auto j416 = checked(parse_json(r416.body));
+      WXDT_CHECK(j416.get("error") != nullptr);
+    }
+  }
+
+  // 6) Non-available state codes & JSON payloads (no fake data!)
+  {
+    const auto r_notfound = client.request("GET", "/api/v1/media/nonexistent_id", token);
+    WXDT_CHECK_EQ(r_notfound.status, 404);
+
+    const auto r_miss = client.request("GET", "/api/v1/media/" + mid_missing, token);
+    WXDT_CHECK_EQ(r_miss.status, 404);
+    const auto j_miss = checked(parse_json(r_miss.body));
+    WXDT_CHECK_EQ(j_miss.get("state")->as_string(), std::string("missing"));
+
+    const auto r_thonly = client.request("GET", "/api/v1/media/" + mid_thumb_orig, token);
+    WXDT_CHECK_EQ(r_thonly.status, 404);
+    const auto j_thonly = checked(parse_json(r_thonly.body));
+    WXDT_CHECK_EQ(j_thonly.get("state")->as_string(), std::string("thumbnail_only"));
+    WXDT_CHECK_EQ(j_thonly.get("thumbnail_media_id")->as_string(), mid_thumb_var);
+
+    // Fetching the thumbnail variant itself succeeds with 200 OK and image/jpeg!
+    const auto r_th_ok = client.request("GET", "/api/v1/media/" + mid_thumb_var, token);
+    WXDT_CHECK(r_th_ok.status == 200 && r_th_ok.headers.at("content-type") == "image/jpeg");
+    WXDT_CHECK(Bytes(r_th_ok.body.begin(), r_th_ok.body.end()) == thumb_jpg);
+
+    const auto r_lock = client.request("GET", "/api/v1/media/" + mid_locked, token);
+    WXDT_CHECK_EQ(r_lock.status, 409);
+    const auto j_lock = checked(parse_json(r_lock.body));
+    WXDT_CHECK_EQ(j_lock.get("state")->as_string(), std::string("key_missing"));
+
+    const auto r_brok = client.request("GET", "/api/v1/media/" + mid_broken, token);
+    WXDT_CHECK_EQ(r_brok.status, 409);
+    const auto j_brok = checked(parse_json(r_brok.body));
+    WXDT_CHECK_EQ(j_brok.get("state")->as_string(), std::string("decode_failed"));
+
+    const auto r_voice = client.request("GET", "/api/v1/media/" + mid_voice, token);
+    WXDT_CHECK_EQ(r_voice.status, 409);
+    const auto j_voice = checked(parse_json(r_voice.body));
+    WXDT_CHECK_EQ(j_voice.get("state")->as_string(), std::string("unsupported"));
+
+    const auto r_vid = client.request("GET", "/api/v1/media/" + mid_video, token);
+    WXDT_CHECK(r_vid.status == 200 && r_vid.headers.at("content-type") == "video/mp4");
+    WXDT_CHECK(Bytes(r_vid.body.begin(), r_vid.body.end()) == mp4_video);
+  }
+
+  // A same-size edit outside both probe windows must invalidate the decoded cache and ETag.
+  {
+    const auto url = "/api/v1/media/" + mid_big;
+    const auto before = client.request("GET", url, token);
+    WXDT_CHECK(before.status == 200 && Bytes(before.body.begin(), before.body.end()) == large_png);
+    const auto path = acct_root / "msg" / "attach" / "big_pic.dat";
+    const auto old_time = fs::last_write_time(path);
+    Bytes edited = large_png;
+    edited[80 * 1024] ^= 1;
+    write_raw_file(path, xor_encode(edited, 0x3Au));
+    fs::last_write_time(path, old_time + std::chrono::seconds(2));
+    const auto sync = f.sync(false);
+    WXDT_CHECK_EQ(sync.media.updated, 1u);
+    const auto after = client.request("GET", url, token, {{"If-None-Match", before.headers.at("etag")}});
+    WXDT_CHECK(after.status == 200 && after.headers.at("etag") != before.headers.at("etag"));
+    WXDT_CHECK(Bytes(after.body.begin(), after.body.end()) == edited);
+  }
+  server.stop();
+
+  // --- Part B: CLI `wxdt media list` & `wxdt media extract` ---
+  {
+    auto run_m = [&](std::vector<std::string> args, int expected_rc = 0) {
+      args.insert(args.end(), {"--store-dir", path_to_utf8(f.out)});
+      auto r = run_wxdt_cli(args, f.base / "cli_media.out");
+      WXDT_CHECK_MSG(r.exit_code == expected_rc, r.output);
+      return r.output;
+    };
+
+    const auto all_json = checked(parse_json(run_m({"media", "list", "--conv", room, "--json"})));
+    WXDT_CHECK(all_json.is_array() && all_json.as_array().size() == 9);
+
+    const auto lock_json =
+        checked(parse_json(run_m({"media", "list", "--state", "key_missing", "--json"})));
+    WXDT_CHECK(lock_json.as_array().size() == 1 &&
+               lock_json.as_array()[0].get("media_id")->as_string() == mid_locked);
+
+    run_m({"media", "list", "--state", "invalid_state"}, 2);
+
+    // Extract decoded XOR .dat -> 0600 PNG on disk
+    const fs::path out_png = f.base / "extracted_good.png";
+    const auto ext_out =
+        checked(parse_json(run_m({"media", "extract", mid_good, "--out", path_to_utf8(out_png), "--json"})));
+    WXDT_CHECK_EQ(ext_out.get("mime")->as_string(), std::string("image/png"));
+    WXDT_CHECK(checked(read_shared_file_all(out_png)) == orig_png);
+    WXDT_CHECK(verify_private_permissions(out_png, false).ok());
+#ifndef _WIN32
+    struct stat pst {};
+    WXDT_CHECK(::stat(out_png.c_str(), &pst) == 0 && (pst.st_mode & 0777) == 0600);
+#endif
+    // Without --force -> fails with code 4; with --force -> succeeds!
+    run_m({"media", "extract", mid_good, "--out", path_to_utf8(out_png)}, 4);
+    run_m({"media", "extract", mid_good, "--out", path_to_utf8(out_png), "--force"}, 0);
+
+    // Raw SILK voice remains extractable even when state == unsupported due to missing ffmpeg!
+    const fs::path out_silk = f.base / "extracted_raw.silk";
+    run_m({"media", "extract", mid_voice, "--out", path_to_utf8(out_silk)}, 0);
+    WXDT_CHECK(checked(read_shared_file_all(out_silk)) == silk_voice);
+    WXDT_CHECK(verify_private_permissions(out_silk, false).ok());
+    // Requesting WAV transcode when ffmpeg is disabled fails cleanly
+    run_m({"media", "extract", mid_voice, "--format", "wav",
+           "--out", path_to_utf8(f.base / "fail.wav")}, 4);
+
+    // Non-extractable image states fail cleanly with proper exit codes
+    run_m({"media", "extract", mid_locked, "--out", path_to_utf8(f.base / "no1.bin")}, 3);
+    run_m({"media", "extract", mid_missing, "--out", path_to_utf8(f.base / "no2.bin")}, 4);
+    run_m({"media", "extract", mid_broken, "--out", path_to_utf8(f.base / "no3.bin")}, 5);
+  }
+
+  // --- Part C: Export Integration (NDJSON media array, HTML --embed-media & size cap, MD) ---
+  {
+    auto run_exp = [&](std::vector<std::string> args, int expected_rc = 0) {
+      args.insert(args.end(), {"--store-dir", path_to_utf8(f.out), "--conv", room});
+      auto r = run_wxdt_cli(args, f.base / "cli_exp.out");
+      WXDT_CHECK_MSG(r.exit_code == expected_rc, r.output);
+      return r.output;
+    };
+
+    // --embed-media on non-html rejected with exit code 2
+    run_exp({"export", "--format", "ndjson", "--embed-media",
+             "--out", path_to_utf8(f.base / "bad.ndjson")}, 2);
+
+    // NDJSON carries real media array (id, kind, state, mime, size)
+    const fs::path nd_out = f.base / "chat.ndjson";
+    run_exp({"export", "--format", "ndjson", "--out", path_to_utf8(nd_out), "--json"});
+    const auto nd_bytes = checked(read_shared_file_all(nd_out));
+    std::istringstream nd_lines(std::string(nd_bytes.begin(), nd_bytes.end()));
+    std::string line;
+    std::map<std::string, J> by_id;
+    while (std::getline(nd_lines, line)) {
+      auto row = checked(parse_json(line));
+      const auto* ma = row.get("media");
+      WXDT_CHECK(ma && ma->is_array());
+      for (const auto& item : ma->as_array()) {
+        WXDT_CHECK(item.get("id") && item.get("kind") && item.get("state") &&
+                   item.get("mime") && item.get("size"));
+        by_id[item.get("id")->as_string()] = item;
+      }
+    }
+    WXDT_CHECK_EQ(by_id.at(mid_good).get("state")->as_string(), std::string("available"));
+    WXDT_CHECK_EQ(by_id.at(mid_good).get("mime")->as_string(), std::string("image/png"));
+    WXDT_CHECK(by_id.at(mid_good).get("size")->as_int() == static_cast<std::int64_t>(orig_png.size()));
+    WXDT_CHECK_EQ(by_id.at(mid_missing).get("state")->as_string(), std::string("missing"));
+    WXDT_CHECK_EQ(by_id.at(mid_locked).get("state")->as_string(), std::string("key_missing"));
+    WXDT_CHECK_EQ(by_id.at(mid_broken).get("state")->as_string(), std::string("decode_failed"));
+    WXDT_CHECK_EQ(by_id.at(mid_video).get("duration_ms")->as_int(), 7500);
+    WXDT_CHECK_EQ(by_id.at(mid_video).get("width")->as_int(), 640);
+    WXDT_CHECK_EQ(by_id.at(mid_voice).get("duration_ms")->as_int(), 3800);
+
+    // HTML --embed-media with size cap (`orig_png` <= 150 bytes embeds as data:image/png;base64,
+    // while `large_png` > 150 bytes degrades cleanly to `embed_skipped:size_limit` placeholder!)
+    const fs::path html_out = f.base / "chat.html";
+    run_exp({"export", "--format", "html", "--embed-media", "--max-embed-bytes", "150",
+             "--out", path_to_utf8(html_out)});
+    const auto html_bytes = checked(read_shared_file_all(html_out));
+    const std::string html(html_bytes.begin(), html_bytes.end());
+    const std::string expected_data_uri = "data:image/png;base64," + base64_encode(orig_png);
+    WXDT_CHECK(html.find(expected_data_uri) != std::string::npos);
+    WXDT_CHECK(html.find("embed_skipped:size_limit") != std::string::npos);
+    WXDT_CHECK(html.find(mid_missing + " missing") != std::string::npos);
+    WXDT_CHECK(html.find(mid_locked + " key_missing") != std::string::npos);
+    WXDT_CHECK(html.find(mid_broken + " decode_failed") != std::string::npos);
+    // thumbnail_only embeds its available 40x30 JPEG thumbnail when within limit!
+    const std::string thumb_uri = "data:image/jpeg;base64," + base64_encode(thumb_jpg);
+    WXDT_CHECK(html.find(thumb_uri) != std::string::npos);
+
+    // Markdown carries real media states
+    const fs::path md_out = f.base / "chat.md";
+    run_exp({"export", "--format", "md", "--out", path_to_utf8(md_out)});
+    const auto md_bytes = checked(read_shared_file_all(md_out));
+    const std::string md(md_bytes.begin(), md_bytes.end());
+    WXDT_CHECK(md.find(mid_good + " available") != std::string::npos);
+    WXDT_CHECK(md.find(mid_locked + " key\\_missing") != std::string::npos);
+    WXDT_CHECK(md.find(mid_missing + " missing") != std::string::npos);
+  }
+}
+
+}  // namespace
+
+void register_p5_tests() {
+  register_test("p5_dat", "xor_roundtrip_corrupt_aes_unknown", test_dat_decoders);
+  register_test("p5_formats", "voice_silk_amr_ffmpeg_fallback_and_mp4_boxes", test_voice_and_mp4);
+  register_test("p5_state", "path_traversal_symlink_escape_and_state_machine_events",
+                test_state_machine_and_path_security);
+  register_test("p5_media", "rest_range_etag_head_cli_and_export_embed",
+                test_rest_media_and_cli_export);
+}
+
+}  // namespace wxdt::test

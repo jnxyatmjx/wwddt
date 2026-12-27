@@ -1,0 +1,8 @@
+build/
+build-*/
+*.log
+*.zip
+code-prompt-*.md
+design-prompt*.md
+agy-*.log
+codex-*.log
