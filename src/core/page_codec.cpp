@@ -5,6 +5,7 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -112,6 +113,14 @@ Result<void> PageCodec::decrypt_page(
   if (out_plain_page.size() != CipherParams::kPageSize) {
     return Error{ErrorLayer::Engine, ErrorCode::InvalidArgument,
                  "Output page buffer must be 4096 bytes"};
+  }
+  // SQLite leaves this one page outside SQLCipher. Check the entire page,
+  // including IV and MAC space, before treating it as an unencrypted hole.
+  if (page_no == kLockBytePage && encrypted_page.size() == CipherParams::kPageSize &&
+      std::all_of(encrypted_page.begin(), encrypted_page.end(),
+                  [](std::uint8_t b) { return b == 0; })) {
+    std::fill(out_plain_page.begin(), out_plain_page.end(), 0);
+    return Result<void>::success();
   }
   auto hmac_ok = verify_page_hmac(page_no, encrypted_page, key);
   if (!hmac_ok.ok()) {

@@ -84,10 +84,12 @@ struct ResolvedExportMedia {
   bool empty() const noexcept { return records.empty(); }
 
   const MediaRecord& primary() const noexcept {
+    const MediaRecord* hd = nullptr;
     for (const auto& r : records) {
-      if (r.variant == "original") return r;
+      if (r.variant == "original" && r.state == "available") return r;
+      if (r.variant == "hd" && r.state == "available") hd = &r;
     }
-    return records.front();
+    return hd ? *hd : records.front();
   }
 
   std::string label_for(const MediaRecord& r, std::string_view extra = {}) const {

@@ -49,6 +49,8 @@
 
 ### message
 
+社区 Windows 真机报告确认了以下八个列名，仍待本机复核。每个字段优先匹配同名列，包括 `local_id`、`server_id`、`create_time`、`local_type`、`message_content`、`compress_content`、`real_sender_id` 和 `packed_info_data`。其余别名保留作兼容回退。
+
 27. 必需表名前缀 `Msg_`。
 28. `local_id` 必需 `local_id` `localId` `mesLocalID` `msg_id` `id`。
 29. `server_id` 可选 `server_id` `msgSvrID` `mesSvrID` `svr_id` `server_seq`。
@@ -61,11 +63,11 @@
 36. `status` 可选 `status` `mesStatus` `msg_status` `flag`。
 37. `message_content` 必需 `message_content` `content` `strContent` `mesContent`。
 38. `compress_content` 可选 `compress_content` `compressed_content` `CompressContent`。
-39. `packed_info_data` 可选 `packed_info_data` `extra_buf` `bytes_extra` `BytesExtra` `ext_info`。
+39. `packed_info_data` 可选 `packed_info_data` `extra_buf` `bytes_extra` `BytesExtra` `ext_info`。用于提取本地图片哈希候选，二进制结构【需探查】。
 
 ## 路径、身份与数据语义
 
-40. 从账号的 `db_storage` 下识别 `contact/contact.db`、`session/session.db` 和 `message/message_<十进制序号>.db`。验证是否存在其他命名或分片形式。
+40. 从账号的 `db_storage` 下识别 `contact/contact.db`、`session/session.db`、`message/message_N.db` 和 `message/biz_message_N.db`。社区 Windows 真机报告中的两类消息分片使用相同规则，N 为非空十进制数字串。仍待本机复核分片范围和序号重叠情况。
 41. 每个分片可有多张消息表，同一会话可出现在多个分片。表名为 `Msg_` 加 username 的 UTF-8 字节的 MD5，恰好 32 位十六进制。验证是否存在不同输入规范。
 42. 分片尾部数字用于排序。同一非零服务器 ID 跨分片冲突时，暂以较大分片序号为新，序号相同再比较本地 ID。验证分片迁移时的先后次序。
 43. `local_id` 为表内单调递增整数，适合作增量水位。核对重建、回填、跳号和 ID 重用。
@@ -88,3 +90,12 @@
 60. 撤回通知候选为类型 10002 的 `sysmsg`，属性 `type=revokemsg` 或含 `revokemsg` 子节点，目标为 `newmsgid`，提示文本为 `replacemsg`。
 61. 内容可为 UTF-8 文本、XML 或二进制。核对主列和独立压缩列的使用条件。当前根据 zstd（含可跳过帧）、LZ4、gzip 魔数标记，保留长度，不解压。核实附加二进制列的实际格式。
 62. 已验证的 schema 指纹集为空。探查匹配候选且未缺必需项时返回 `compatible`，人工核实指纹加入集合后才可能返回 `verified`。
+
+## 大库、媒体与索引复核
+
+以下规则依据社区 Windows 真机报告，尚待本机复核。仅记录结构与计数。
+
+63. 检查超过 1 GiB 的库在偏移 `0x40000000` 的第 262145 页是否整页全零。仅该位置的完整零页透传，主库、已提交 WAL 和增量镜像采用相同规则。
+64. 图片目录按 `msg/attach/<md5(会话 username)>/<YYYY-MM>/Img/` 定位。对照 `<哈希>.dat`、`<哈希>_t.dat` 和 `<哈希>_h.dat`，分别核实 `original`、`thumbnail` 和 `hd`。年月暂用消息时间的本地月份，尤其要核对跨月和延迟下载。
+65. 【需探查】暂从 `packed_info_data` 中提取最多 16 个不同的连续 32 位 ASCII 十六进制串，转小写后按出现顺序匹配文件名。核实字段边界、多个候选的含义和优先级。消息 XML 的 `md5` 是 CDN 内容摘要，不参与本地定位。无匹配时回退到显式路径、文件名和有界目录扫描。
+66. 用 `doctor --probe` 查看每库 `integrity_check`。声明使用 `MMFtsTokenizer` 的 FTS5 库逐物理表检查，含 `*_data`、`*_idx`、`*_content`、`*_docsize`、`*_config` 等影子表。全部通过时报告 `complete_with_index_gaps`，虚拟索引语义仍未验证。任一物理表检查失败均报告 `failed`。核实真实虚表声明、影子表布局和本机 SQLite 版本。

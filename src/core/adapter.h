@@ -70,7 +70,7 @@ struct SchemaProfile {
   // 【需探查】 Relative source paths, message shard order and timestamp unit.
   std::string contact_path;
   std::string session_path;
-  std::string message_path_prefix;
+  std::vector<std::string> message_path_prefixes;
   std::string message_path_suffix;
   std::int64_t millis_threshold = 0;
   std::int64_t self_sender_value = 1;
@@ -135,6 +135,7 @@ struct DbProbeReport {
   bool readable = true;
   bool degraded = false;
   std::string error_detail;
+  std::string integrity_status;
   std::vector<TablePatternProbe> table_patterns;
 };
 
@@ -147,14 +148,18 @@ struct ProbeReport {
   bool contact_degraded = false;
   bool session_degraded = false;
   bool message_degraded = false;
+  bool index_gaps = false;
+  bool integrity_failed = false;
   std::vector<std::string> warnings;
   std::vector<DbProbeReport> databases;
 
-  bool any_degraded() const noexcept {
-    return contact_degraded || session_degraded || message_degraded ||
+  bool has_sync_errors() const noexcept {
+    return integrity_failed || contact_degraded || session_degraded || message_degraded ||
            profile_match == "degraded";
   }
 
+  bool any_degraded() const noexcept { return index_gaps || has_sync_errors(); }
+  const char* sync_status() const noexcept;
   JsonValue to_json() const;
 };
 
@@ -243,6 +248,7 @@ struct MirrorDbInput {
   std::filesystem::path mirror_path;
   bool available = true;
   std::string error_detail;
+  std::string integrity_status;
 };
 
 struct ShardSessionTableRef {

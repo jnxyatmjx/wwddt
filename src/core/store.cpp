@@ -955,6 +955,9 @@ Result<std::optional<MirrorCheckpoint>> Store::load_db_checkpoint(
       cp.fingerprint.wal_header_len = static_cast<std::uint32_t>(wb.size());
     }
   }
+  if (const auto* v = fp.get("integrity_check"); v && v->is_string()) {
+    cp.integrity_status = v->as_string();
+  }
   if (const auto* v = fp.get("output_pages"); v != nullptr && v->is_int() && v->as_int() >= 0) {
     cp.output_pages = static_cast<std::uint32_t>(v->as_int());
   }
@@ -991,6 +994,7 @@ Result<void> Store::save_db_checkpoint(
   fp.set("wal_header_hex",
          JsonValue::make_string(bytes_to_hex(Span<const std::uint8_t>(
              cp.fingerprint.wal_header.data(), cp.fingerprint.wal_header_len))));
+  fp.set("integrity_check", JsonValue::make_string(cp.integrity_status));
   fp.set("output_pages", JsonValue::make_int(cp.output_pages));
 
   std::vector<std::uint8_t> packed_hmacs;
@@ -1744,7 +1748,7 @@ Result<std::vector<MediaRecord>> Store::list_media(
   }
   if (!filter.variant.empty() && !is_valid_media_variant(filter.variant)) {
     return Error{ErrorLayer::Usage, ErrorCode::InvalidArgument,
-                 "Invalid --variant value (expected original|thumbnail)"};
+                 "Invalid --variant value (expected original|thumbnail|hd)"};
   }
 
   std::vector<MediaRecord> out;

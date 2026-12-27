@@ -43,6 +43,14 @@ std::string compute_media_id(
 struct MediaProfile {
   std::string name;
 
+  // Windows community report 【需探查】. Month uses the local calendar.
+  std::string image_root = "msg/attach";
+  std::string image_subdir = "Img";
+  std::string image_suffix = ".dat";
+  std::string image_thumb_suffix = "_t.dat";
+  std::string image_hd_suffix = "_h.dat";
+  std::size_t max_packed_hashes = 16;
+
   // 【需探查】 Candidate media subdirectories relative to <account_root>, ordered per media kind.
   // Observed / community candidates include msg/attach, msg/video, msg/file, msg/voice,
   // msg/emoji, business, and FileStorage/* layouts.
@@ -69,8 +77,7 @@ struct MediaProfile {
   // <emoji>, and <appmsg>/<appattach>.
   std::vector<std::string> xml_orig_path_keys;
   std::vector<std::string> xml_thumb_path_keys;
-  std::vector<std::string> xml_md5_keys;
-  std::vector<std::string> xml_thumb_md5_keys;
+  std::vector<std::string> local_hash_columns;
   std::vector<std::string> xml_filename_keys;
   std::vector<std::string> xml_duration_ms_keys;
   std::vector<std::string> xml_duration_sec_keys;
@@ -93,7 +100,7 @@ struct MediaRecord {
   std::string conv_id;  // Populated on joined queries / event emission
   // "image", "voice", "video", "file", "sticker"
   std::string kind;
-  // "original" or "thumbnail"
+  // "original", "thumbnail" or "hd"
   std::string variant = "original";
   // Forward-slash path relative to account root directory (empty when missing / rejected)
   std::string local_path;
@@ -129,8 +136,9 @@ struct ExtractedMediaRef {
   std::string kind;
   std::vector<std::string> orig_paths;
   std::vector<std::string> thumb_paths;
-  std::vector<std::string> md5_list;
-  std::vector<std::string> thumb_md5_list;
+  std::vector<std::string> packed_hashes;
+  std::vector<std::string> local_hashes;
+  std::string image_month;
   std::string file_name;
   std::optional<std::int64_t> duration_ms;
 
@@ -138,7 +146,7 @@ struct ExtractedMediaRef {
   static ExtractedMediaRef from_json(const JsonValue& obj, std::string_view fallback_kind);
 };
 
-// Extracts media references (paths, filenames, md5, voice/video duration) from a normalized
+// Extracts media references (paths, filenames, local hashes, voice/video duration) from a normalized
 // Message and optional RawMessageRow without touching the filesystem.
 std::optional<ExtractedMediaRef> extract_media_ref_from_message(
     const Message& msg,
@@ -263,13 +271,14 @@ class AccountMediaResolver {
       std::filesystem::path account_root,
       const MediaProfile& profile = MediaProfile::wechat4_default());
 
-  // Resolves & probes `original` (and optional `thumbnail`) MediaRecord rows for one message.
+  // Resolves & probes `original` (and optional `thumbnail` and `hd`) MediaRecord rows for one message.
   // Only stats and reads bounded headers/tails.
   std::vector<MediaRecord> resolve_for_message(
       std::string_view account_id,
       std::string_view msg_uid,
       std::string_view conv_id,
-      const ExtractedMediaRef& ref);
+      const ExtractedMediaRef& ref,
+      const std::vector<MediaRecord>& previous = {});
 
   // Fast incremental refresh of an existing message's media records:
   // reuses cached stats when local file size & mtime_ns are unchanged.
@@ -284,7 +293,7 @@ class AccountMediaResolver {
   std::optional<ResolvedMediaFile> find_candidate_file(
       const ExtractedMediaRef& ref,
       const std::vector<std::string>& tokens,
-      bool is_thumbnail);
+      std::string_view variant);
 
   MediaRecord probe_resolved_file(
       std::string_view account_id,

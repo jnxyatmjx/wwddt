@@ -137,12 +137,18 @@ void Watcher::run(Account account, bool maintenance) {
       sync.full = full || state.failures > 0;
       auto report = SyncService::run(sync);
       if (report) bus_.notify();
-      if (!report || failed || report.value().exit_code != ExitCode::Ok) {
+      // Missing private tokenizer support is permanent. A completed physical
+      // check advances the sync clock and must not trigger a full retry loop.
+      const bool index_gaps_only = report && report.value().accounts.size() == 1 &&
+          report.value().accounts.front().probe.index_gaps &&
+          !report.value().accounts.front().probe.has_sync_errors();
+      if (!report || failed || (report.value().exit_code != ExitCode::Ok && !index_gaps_only)) {
         state.last_error = !report ? report.error().code_name() :
             (failed ? "SourceUnreadable" : "SyncDegraded");
         ++state.failures;
         if (!report) full = true; // mirror may have advanced past a rolled-back checkpoint
       } else {
+        state.status = index_gaps_only ? kIndexGapsStatus : "ok";
         state.last_sync = current_utc_iso8601();
         state.last_error.clear();
         state.failures = 0;
@@ -159,8 +165,9 @@ void Watcher::run(Account account, bool maintenance) {
       ++state.failures;
       full = true;
     }
-    state.degraded = state.failures > 0;
-    if (state.degraded)
+    if (state.failures > 0) state.status = "failed";
+    state.degraded = state.status != "ok";
+    if (state.failures > 0)
       delay = std::min(milliseconds(30000), options_.retry * (1 << std::min(10, state.failures - 1)));
     std::lock_guard<std::mutex> lock(mutex_);
     health_.at(account.account_id) = state;

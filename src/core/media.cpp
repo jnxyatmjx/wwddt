@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -366,7 +367,7 @@ bool is_valid_media_kind(std::string_view kind) noexcept {
 }
 
 bool is_valid_media_variant(std::string_view variant) noexcept {
-  return variant == "original" || variant == "thumbnail";
+  return variant == "original" || variant == "thumbnail" || variant == "hd";
 }
 
 std::string message_type_to_media_kind(std::string_view message_type) {
@@ -400,7 +401,7 @@ const MediaProfile& MediaProfile::wechat4_default() {
     // 【需探查】 微信 4.x 账号目录下各媒体类型的候选子目录（按优先级排列，待 Windows/Linux 实机核实）
     p.candidate_dirs_by_kind = {
         {"image",
-         {"msg/attach", "FileStorage/MsgAttach", "FileStorage/Image",
+         {p.image_root, "FileStorage/MsgAttach", "FileStorage/Image",
           "msg/image", "image", "business"}},
         {"video",
          {"msg/video", "FileStorage/Video", "msg/attach", "video", "business"}},
@@ -415,7 +416,7 @@ const MediaProfile& MediaProfile::wechat4_default() {
 
     // 【需探查】 仅给裸文件名/MD5 时的原件扩展名候选
     p.original_exts_by_kind = {
-        {"image", {".dat", "_h.dat", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}},
+        {"image", {p.image_suffix, ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}},
         {"video", {".mp4", ".mov"}},
         {"voice", {".silk", ".aud", ".amr", ".slk"}},
         {"sticker", {".gif", ".png", ".webp", ".dat", ""}},
@@ -424,7 +425,7 @@ const MediaProfile& MediaProfile::wechat4_default() {
 
     // 【需探查】 本地缩略图命名后缀与前缀候选（如 <stem>_t.dat、<stem>_thumb.jpg、th_<stem>）
     p.thumbnail_suffixes = {
-        "_t.dat", "_thumb.dat", ".t.dat", "_s.dat", "_t.jpg", "_thumb.jpg", "_thumb.png"};
+        p.image_thumb_suffix, "_thumb.dat", ".t.dat", "_s.dat", "_t.jpg", "_thumb.jpg", "_thumb.png"};
     p.thumbnail_prefixes = {"th_"};
 
     // 【需探查】 微信 4.x 新版 AES 加密 .dat 头部魔数特征（07 08 "V1" 08 07 / 07 08 "V2" 08 07 等）
@@ -453,10 +454,7 @@ const MediaProfile& MediaProfile::wechat4_default() {
         "attachpath", "src", "origpath", "hdpath", "img_path", "media_path"};
     p.xml_thumb_path_keys = {
         "thumbpath", "thumb_path", "thumb", "thumblocalpath"};
-    p.xml_md5_keys = {
-        "md5", "filemd5", "rawmd5", "cdnhdimgmd5", "cdnmidimgmd5", "cdnvideomd5"};
-    p.xml_thumb_md5_keys = {
-        "cdnthumbmd5", "thumbmd5"};
+    p.local_hash_columns = {"md5", "filemd5", "rawmd5"};
     p.xml_filename_keys = {
         "filename", "file_name", "name"};
     p.xml_duration_ms_keys = {
@@ -502,8 +500,9 @@ JsonValue ExtractedMediaRef::to_json() const {
   };
   if (!orig_paths.empty()) o.set("orig_paths", to_arr(orig_paths));
   if (!thumb_paths.empty()) o.set("thumb_paths", to_arr(thumb_paths));
-  if (!md5_list.empty()) o.set("md5_list", to_arr(md5_list));
-  if (!thumb_md5_list.empty()) o.set("thumb_md5_list", to_arr(thumb_md5_list));
+  if (!packed_hashes.empty()) o.set("packed_hashes", to_arr(packed_hashes));
+  if (!local_hashes.empty()) o.set("local_hashes", to_arr(local_hashes));
+  if (!image_month.empty()) o.set("image_month", JsonValue::make_string(image_month));
   if (!file_name.empty()) o.set("file_name", JsonValue::make_string(file_name));
   if (duration_ms.has_value()) o.set("duration_ms", JsonValue::make_int(*duration_ms));
   return o;
@@ -529,8 +528,12 @@ ExtractedMediaRef ExtractedMediaRef::from_json(
   };
   read_arr("orig_paths", ref.orig_paths);
   read_arr("thumb_paths", ref.thumb_paths);
-  read_arr("md5_list", ref.md5_list);
-  read_arr("thumb_md5_list", ref.thumb_md5_list);
+  // Do not reuse legacy md5_list/thumbnail digests sourced from CDN XML.
+  read_arr("packed_hashes", ref.packed_hashes);
+  read_arr("local_hashes", ref.local_hashes);
+  if (const auto* month = obj.get("image_month"); month && month->is_string()) {
+    ref.image_month = month->as_string();
+  }
   if (const auto* fn = obj.get("file_name"); fn && fn->is_string()) {
     ref.file_name = fn->as_string();
   }
@@ -551,6 +554,33 @@ std::optional<ExtractedMediaRef> extract_media_ref_from_message(
 
   ExtractedMediaRef ref;
   ref.kind = kind;
+  if (kind == "image" && raw && !raw->packed_info_bytes.empty()) {
+    // 【需探查】The binary structure is unknown. Match whole ASCII hex runs only,
+    // including data after NUL, and bound the number of filesystem probes.
+    const auto& data = raw->packed_info_bytes;
+    const std::string_view bytes(reinterpret_cast<const char*>(data.data()), data.size());
+    constexpr auto hex = "0123456789abcdefABCDEF";
+    std::size_t pos = 0;
+    while (pos < bytes.size() && ref.packed_hashes.size() < profile.max_packed_hashes) {
+      const auto start = bytes.find_first_of(hex, pos);
+      if (start == std::string_view::npos) break;
+      pos = std::min(bytes.find_first_not_of(hex, start), bytes.size());
+      if (pos - start == 32) push_unique_str(ref.packed_hashes, ascii_lower(bytes.substr(start, 32)));
+    }
+    if (!ref.packed_hashes.empty() && msg.ts > 0) {
+      const auto time = static_cast<std::time_t>(msg.ts);
+      std::tm local{};
+#ifdef _WIN32
+      const bool ok = localtime_s(&local, &time) == 0;
+#else
+      const bool ok = localtime_r(&time, &local) != nullptr;
+#endif
+      char month[8]{};
+      if (ok && std::strftime(month, sizeof(month), "%Y-%m", &local) == 7) {
+        ref.image_month = month;
+      }
+    }
+  }
 
   // 1) Inspect already-parsed content_json (e.g. app.file file_name/title).
   if (!msg.content_json.empty() && msg.content_json != "{}") {
@@ -592,14 +622,7 @@ std::optional<ExtractedMediaRef> extract_media_ref_from_message(
       auto it = xf.kv.find(ascii_lower(k));
       if (it != xf.kv.end()) push_unique_str(ref.thumb_paths, it->second);
     }
-    for (const auto& k : profile.xml_md5_keys) {
-      auto it = xf.kv.find(ascii_lower(k));
-      if (it != xf.kv.end()) push_unique_str(ref.md5_list, it->second);
-    }
-    for (const auto& k : profile.xml_thumb_md5_keys) {
-      auto it = xf.kv.find(ascii_lower(k));
-      if (it != xf.kv.end()) push_unique_str(ref.thumb_md5_list, it->second);
-    }
+    // 消息 XML 的 md5（含缩略图摘要）是 CDN 内容摘要，不用于定位本地文件。
     if (ref.file_name.empty()) {
       for (const auto& k : profile.xml_filename_keys) {
         auto it = xf.kv.find(ascii_lower(k));
@@ -644,7 +667,7 @@ std::optional<ExtractedMediaRef> extract_media_ref_from_message(
         if (ref.file_name.empty() && plain.find('.') != std::string_view::npos) {
           ref.file_name = std::string(plain);
         } else if (plain.size() == 32) {
-          push_unique_str(ref.md5_list, plain);
+          push_unique_str(ref.local_hashes, plain);
         }
       }
     }
@@ -664,9 +687,9 @@ std::optional<ExtractedMediaRef> extract_media_ref_from_message(
             } else if (std::find(profile.xml_orig_path_keys.begin(), profile.xml_orig_path_keys.end(), cl) !=
                        profile.xml_orig_path_keys.end()) {
               push_unique_str(ref.orig_paths, val.as_string());
-            } else if (std::find(profile.xml_md5_keys.begin(), profile.xml_md5_keys.end(), cl) !=
-                       profile.xml_md5_keys.end()) {
-              push_unique_str(ref.md5_list, val.as_string());
+            } else if (std::find(profile.local_hash_columns.begin(), profile.local_hash_columns.end(), cl) !=
+                       profile.local_hash_columns.end()) {
+              push_unique_str(ref.local_hashes, val.as_string());
             } else if (ref.file_name.empty() &&
                        std::find(profile.xml_filename_keys.begin(), profile.xml_filename_keys.end(), cl) !=
                            profile.xml_filename_keys.end()) {
@@ -2270,9 +2293,11 @@ bool looks_like_thumbnail_name(std::string_view path_or_name, const MediaProfile
 std::optional<ResolvedMediaFile> AccountMediaResolver::find_candidate_file(
     const ExtractedMediaRef& ref,
     const std::vector<std::string>& tokens,
-    bool is_thumbnail) {
+    std::string_view variant) {
+  const bool is_thumbnail = variant == "thumbnail";
+  const bool is_hd = variant == "hd";
   const auto& explicit_paths = is_thumbnail ? ref.thumb_paths : ref.orig_paths;
-  const bool want_original = !is_thumbnail &&
+  const bool want_original = variant == "original" &&
       (ref.kind == "image" || ref.kind == "video" || ref.kind == "sticker");
   const auto dirs_it = profile_.candidate_dirs_by_kind.find(ref.kind);
   const std::vector<std::string> empty_dirs;
@@ -2292,6 +2317,11 @@ std::optional<ResolvedMediaFile> AccountMediaResolver::find_candidate_file(
     return std::nullopt;
   };
 
+  auto wrong_variant = [&](std::string_view name) {
+    return want_original && (looks_like_thumbnail_name(name, profile_) ||
+           (ref.kind == "image" && ends_with(ascii_lower(name), profile_.image_hd_suffix)));
+  };
+
   // 1) Explicit relative paths (first directly under account_root, then under candidate dirs).
   for (const auto& raw_p : explicit_paths) {
     auto norm = normalize_relative_media_path(raw_p);
@@ -2299,7 +2329,14 @@ std::optional<ResolvedMediaFile> AccountMediaResolver::find_candidate_file(
       // Traversal / forbidden syntax: never attempt under subdirectories!
       continue;
     }
-    if (want_original && looks_like_thumbnail_name(norm.value(), profile_)) continue;
+    if (is_hd) {
+      const auto slash = norm.value().rfind('/');
+      const auto sibling = norm.value().substr(0, slash == std::string::npos ? 0 : slash + 1) +
+                           strip_known_ext(norm.value()) + profile_.image_hd_suffix;
+      if (auto hit = try_path(sibling)) return hit;
+      continue;
+    }
+    if (wrong_variant(norm.value())) continue;
     if (auto hit = try_path(norm.value())) return hit;
   }
 
@@ -2310,7 +2347,7 @@ std::optional<ResolvedMediaFile> AccountMediaResolver::find_candidate_file(
         s == "." || s == "..") {
       return;
     }
-    if (want_original && looks_like_thumbnail_name(s, profile_)) return;
+    if (wrong_variant(s)) return;
     if (std::find(candidate_names.begin(), candidate_names.end(), s) == candidate_names.end()) {
       candidate_names.push_back(std::move(s));
     }
@@ -2345,7 +2382,9 @@ std::optional<ResolvedMediaFile> AccountMediaResolver::find_candidate_file(
     auto norm = normalize_relative_media_path(tok);
     if (!norm.ok()) continue;
     const std::string stem = strip_known_ext(norm.value());
-    if (is_thumbnail) {
+    if (is_hd) {
+      add_name(stem + profile_.image_hd_suffix);
+    } else if (is_thumbnail) {
       for (const auto& sfx : profile_.thumbnail_suffixes) {
         add_name(stem + sfx);
       }
@@ -2536,58 +2575,92 @@ std::vector<MediaRecord> AccountMediaResolver::resolve_for_message(
     std::string_view account_id,
     std::string_view msg_uid,
     std::string_view conv_id,
-    const ExtractedMediaRef& ref) {
-  std::vector<MediaRecord> out;
-  if (ref.kind.empty()) return out;
+    const ExtractedMediaRef& ref,
+    const std::vector<MediaRecord>& previous) {
+  if (ref.kind.empty()) return {};
+  using File = std::optional<ResolvedMediaFile>;
+  File original, thumb, hd;
+  const bool image = ref.kind == "image";
 
-  std::vector<std::string> orig_tokens = ref.md5_list;
-  if (!ref.file_name.empty()) push_unique_str(orig_tokens, ref.file_name);
-  for (const auto& p : ref.orig_paths) {
-    const std::size_t slash = p.find_last_of("/\\");
-    if (slash == std::string::npos) push_unique_str(orig_tokens, p);
-  }
-
-  const auto orig_file =
-      find_candidate_file(ref, orig_tokens, /*is_thumbnail=*/false);
-
-  std::optional<ResolvedMediaFile> thumb_file;
-  if (ref.kind == "image" || ref.kind == "video" || ref.kind == "sticker") {
-    std::vector<std::string> thumb_tokens = ref.thumb_md5_list;
-    for (const auto& t : orig_tokens) push_unique_str(thumb_tokens, t);
-    thumb_file = find_candidate_file(ref, thumb_tokens, /*is_thumbnail=*/true);
-    if (thumb_file.has_value() && orig_file.has_value() &&
-        thumb_file->normalized_rel_path == orig_file->normalized_rel_path) {
-      thumb_file.reset();
+  // Match a single packed candidate and directory for all three siblings.
+  // Direct probes also work when the account exceeds the fallback scan budget.
+  if (image && !ref.packed_hashes.empty() && !ref.image_month.empty()) {
+    auto conversation = compute_md5_hex(conv_id);
+    if (conversation) {
+      const auto dir = profile_.image_root + "/" + conversation.value() + "/" +
+                       ref.image_month + "/" + profile_.image_subdir + "/";
+      for (const auto& hash : ref.packed_hashes) {
+        auto find = [&](const std::string& suffix) -> File {
+          auto path = resolve_account_media_path(account_root_, dir + hash + suffix);
+          if (path) return std::move(path.value());
+          return std::nullopt;
+        };
+        original = find(profile_.image_suffix);
+        thumb = find(profile_.image_thumb_suffix);
+        hd = find(profile_.image_hd_suffix);
+        if (original || thumb || hd) break;
+      }
     }
   }
 
-  std::optional<MediaRecord> thumb_rec;
-  if (thumb_file.has_value()) {
-    thumb_rec = probe_resolved_file(
-        account_id, msg_uid, conv_id, ref.kind, "thumbnail", ref, *thumb_file);
+  if (!original && !thumb && !hd) {
+    // Revalidate cached fallback paths before scanning again, but only if
+    // the reference is unchanged. Older XML-derived digests cannot qualify.
+    if (!previous.empty()) {
+      const auto json = serialize_json(ref.to_json(), false);
+      for (const auto& row : previous) {
+        if (row.local_path.empty() || row.ref_json != json || row.conv_id != conv_id) continue;
+        auto cached = resolve_account_media_path(account_root_, row.local_path);
+        if (!cached) continue;
+        if (row.variant == "original") original = std::move(cached.value());
+        else if (row.variant == "thumbnail") thumb = std::move(cached.value());
+        else if (row.variant == "hd") hd = std::move(cached.value());
+      }
+    }
+    auto tokens = ref.packed_hashes;
+    for (const auto& hash : ref.local_hashes) push_unique_str(tokens, hash);
+    if (!ref.file_name.empty()) push_unique_str(tokens, ref.file_name);
+    for (const auto& path : ref.orig_paths) {
+      if (path.find_last_of("/\\") == std::string::npos) push_unique_str(tokens, path);
+    }
+    if (!original) original = find_candidate_file(ref, tokens, "original");
+    if (image || ref.kind == "video" || ref.kind == "sticker") {
+      if (!thumb) thumb = find_candidate_file(ref, tokens, "thumbnail");
+      if (thumb && original && thumb->normalized_rel_path == original->normalized_rel_path) {
+        thumb.reset();
+      }
+    }
+    if (image && !hd) hd = find_candidate_file(ref, tokens, "hd");
   }
 
-  MediaRecord orig_rec;
-  if (orig_file.has_value()) {
-    orig_rec = probe_resolved_file(
-        account_id, msg_uid, conv_id, ref.kind, "original", ref, *orig_file);
-  } else {
-    orig_rec.media_id = compute_media_id(account_id, msg_uid, ref.kind, "original");
-    orig_rec.account_id = std::string(account_id);
-    orig_rec.msg_uid = std::string(msg_uid);
-    orig_rec.conv_id = std::string(conv_id);
-    orig_rec.kind = ref.kind;
-    orig_rec.variant = "original";
-    orig_rec.duration_ms = ref.duration_ms;
-    orig_rec.ref_json = serialize_json(ref.to_json(), false);
-    orig_rec.state = (thumb_rec.has_value() && thumb_rec->state == "available")
-                         ? "thumbnail_only"
-                         : "missing";
-  }
-
-  out.push_back(std::move(orig_rec));
-  if (thumb_rec.has_value()) {
-    out.push_back(std::move(*thumb_rec));
+  std::vector<MediaRecord> out;
+  auto add = [&](const std::string& variant, const File& file) {
+    const MediaRecord* prev = nullptr;
+    for (const auto& row : previous) {
+      if (row.variant == variant && row.kind == ref.kind) prev = &row;
+    }
+    if (file) {
+      out.push_back(probe_resolved_file(account_id, msg_uid, conv_id, ref.kind,
+                                        variant, ref, *file, prev));
+    } else if (variant == "original" || prev) {
+      // Retain missing variants to signal removal and keep stable media IDs.
+      MediaRecord missing;
+      missing.media_id = compute_media_id(account_id, msg_uid, ref.kind, variant);
+      missing.account_id = std::string(account_id);
+      missing.msg_uid = std::string(msg_uid);
+      missing.conv_id = std::string(conv_id);
+      missing.kind = ref.kind;
+      missing.variant = variant;
+      if (variant == "original") missing.duration_ms = ref.duration_ms;
+      missing.ref_json = serialize_json(ref.to_json(), false);
+      out.push_back(std::move(missing));
+    }
+  };
+  add("original", original);
+  add("thumbnail", thumb);
+  add("hd", hd);
+  if (!original && !hd && thumb && out[1].state == "available") {
+    out.front().state = "thumbnail_only";
   }
   return out;
 }
@@ -2598,107 +2671,12 @@ std::vector<MediaRecord> AccountMediaResolver::refresh_for_message(
     std::string_view conv_id,
     const std::vector<MediaRecord>& existing_rows) {
   if (existing_rows.empty()) return {};
-
-  const MediaRecord* prev_orig = nullptr;
-  const MediaRecord* prev_thumb = nullptr;
-  for (const auto& r : existing_rows) {
-    if (r.variant == "original") prev_orig = &r;
-    else if (r.variant == "thumbnail") prev_thumb = &r;
-  }
-
-  const MediaRecord& primary = prev_orig ? *prev_orig : existing_rows.front();
+  const auto& primary = existing_rows.front();
+  auto parsed = parse_json(primary.ref_json);
   ExtractedMediaRef ref;
   ref.kind = primary.kind;
-  if (!primary.ref_json.empty() && primary.ref_json != "{}") {
-    auto parsed = parse_json(primary.ref_json);
-    if (parsed.ok()) {
-      ref = ExtractedMediaRef::from_json(parsed.value(), primary.kind);
-    }
-  }
-  if (!primary.local_path.empty()) {
-    push_unique_str(ref.orig_paths, primary.local_path);
-  }
-  if (prev_thumb != nullptr && !prev_thumb->local_path.empty()) {
-    push_unique_str(ref.thumb_paths, prev_thumb->local_path);
-  }
-
-  // Fast path: if existing files are already resolved and their (size, mtime_ns) are unchanged,
-  // avoid re-searching directories or re-reading headers!
-  std::optional<ResolvedMediaFile> orig_file;
-  if (prev_orig != nullptr && !prev_orig->local_path.empty()) {
-    auto r = resolve_account_media_path(account_root_, prev_orig->local_path);
-    if (r.ok()) orig_file = std::move(r.value());
-  }
-  std::optional<ResolvedMediaFile> thumb_file;
-  if (prev_thumb != nullptr && !prev_thumb->local_path.empty()) {
-    auto r = resolve_account_media_path(account_root_, prev_thumb->local_path);
-    if (r.ok()) thumb_file = std::move(r.value());
-  }
-
-  std::vector<std::string> orig_tokens = ref.md5_list;
-  if (!ref.file_name.empty()) push_unique_str(orig_tokens, ref.file_name);
-  for (const auto& p : ref.orig_paths) {
-    if (p.find_last_of("/\\") == std::string::npos) push_unique_str(orig_tokens, p);
-  }
-
-  if (!orig_file.has_value()) {
-    orig_file = find_candidate_file(ref, orig_tokens, /*is_thumbnail=*/false);
-  }
-  if (!thumb_file.has_value() &&
-      (ref.kind == "image" || ref.kind == "video" || ref.kind == "sticker")) {
-    std::vector<std::string> thumb_tokens = ref.thumb_md5_list;
-    for (const auto& t : orig_tokens) push_unique_str(thumb_tokens, t);
-    thumb_file = find_candidate_file(ref, thumb_tokens, /*is_thumbnail=*/true);
-    if (thumb_file.has_value() && orig_file.has_value() &&
-        thumb_file->normalized_rel_path == orig_file->normalized_rel_path) {
-      thumb_file.reset();
-    }
-  }
-
-  std::optional<MediaRecord> thumb_rec;
-  if (thumb_file.has_value()) {
-    thumb_rec = probe_resolved_file(
-        account_id, msg_uid, conv_id, ref.kind, "thumbnail", ref, *thumb_file, prev_thumb);
-  } else if (prev_thumb != nullptr) {
-    // Previously existing thumbnail disappeared from disk -> transition thumbnail to missing!
-    MediaRecord missing_thumb;
-    missing_thumb.media_id = prev_thumb->media_id;
-    missing_thumb.account_id = std::string(account_id);
-    missing_thumb.msg_uid = std::string(msg_uid);
-    missing_thumb.conv_id = std::string(conv_id);
-    missing_thumb.kind = ref.kind;
-    missing_thumb.variant = "thumbnail";
-    missing_thumb.state = "missing";
-    missing_thumb.ref_json = serialize_json(ref.to_json(), false);
-    thumb_rec = std::move(missing_thumb);
-  }
-
-  MediaRecord orig_rec;
-  if (orig_file.has_value()) {
-    orig_rec = probe_resolved_file(
-        account_id, msg_uid, conv_id, ref.kind, "original", ref, *orig_file, prev_orig);
-  } else {
-    orig_rec.media_id = prev_orig != nullptr
-                            ? prev_orig->media_id
-                            : compute_media_id(account_id, msg_uid, ref.kind, "original");
-    orig_rec.account_id = std::string(account_id);
-    orig_rec.msg_uid = std::string(msg_uid);
-    orig_rec.conv_id = std::string(conv_id);
-    orig_rec.kind = ref.kind;
-    orig_rec.variant = "original";
-    orig_rec.duration_ms = ref.duration_ms;
-    orig_rec.ref_json = serialize_json(ref.to_json(), false);
-    orig_rec.state = (thumb_rec.has_value() && thumb_rec->state == "available")
-                         ? "thumbnail_only"
-                         : "missing";
-  }
-
-  std::vector<MediaRecord> out;
-  out.push_back(std::move(orig_rec));
-  if (thumb_rec.has_value()) {
-    out.push_back(std::move(*thumb_rec));
-  }
-  return out;
+  if (parsed) ref = ExtractedMediaRef::from_json(parsed.value(), primary.kind);
+  return resolve_for_message(account_id, msg_uid, conv_id, ref, existing_rows);
 }
 
 namespace {

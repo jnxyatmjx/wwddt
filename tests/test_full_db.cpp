@@ -13,6 +13,41 @@ namespace wxdt::test {
 
 namespace {
 
+void test_lock_byte_main_pages() {
+  const auto salt = make_test_salt(42);
+  auto key = derive_key_from_raw(make_test_raw_key(32), salt);
+  WXDT_CHECK(key);
+  constexpr std::uint32_t last = 262146;
+  using Page = std::vector<std::uint8_t>;
+  const Page zero(CipherParams::kPageSize);
+  // Generate just the requested pages of a logical 262146-page main DB.
+  auto source = [&](std::uint32_t page) {
+    Page encrypted = zero;
+    if (page != 262145) {
+      auto plain = make_synthetic_plain_page(page, 35, 0, last);
+      WXDT_CHECK(testing::encrypt_page(page, plain, key.value(), salt, encrypted));
+    }
+    return encrypted;
+  };
+  for (auto page : {1u, last - 2, last - 1, last}) {
+    auto encrypted = source(page);
+    Page out(CipherParams::kPageSize, 0xff);
+    PageHmac tag{};
+    auto full = MirrorWriter::materialize_page(page, encrypted, key.value(), out, tag);
+    WXDT_CHECK(full && full.value());
+    if (page == 1) WXDT_CHECK_EQ(read_be32(out.data() + 28), last);
+    if (page == 262145) WXDT_CHECK(out == zero);
+    PageHmac next{};
+    auto same = MirrorWriter::materialize_page(page, encrypted, key.value(), out, next, &tag);
+    WXDT_CHECK(same && !same.value() && next == tag);
+    if (page == 262145) encrypted[1024] = 1;
+    else encrypted = zero;
+    auto bad = MirrorWriter::materialize_page(page, encrypted, key.value(), out, next, &tag);
+    WXDT_CHECK(!bad && bad.error().code == ErrorCode::HmacMismatch);
+    WXDT_CHECK_EQ(bad.error().page_no, page);
+  }
+}
+
 void test_full_db_materialize_byte_for_byte_and_modeled_differences() {
   TempDir tmp("wxdt_fulldb_");
   const auto salt = make_test_salt(0x21u);
@@ -169,6 +204,7 @@ void test_snapshot_reader_concurrent_change_retry_and_exhaustion() {
 }  // namespace
 
 void register_full_db_tests() {
+  register_test("full_db", "lock_byte_main_pages", test_lock_byte_main_pages);
   register_test("full_db", "materialize_byte_for_byte_and_modeled_differences",
                 test_full_db_materialize_byte_for_byte_and_modeled_differences);
   register_test("full_db", "snapshot_reader_retry_and_unstable_exhaustion",

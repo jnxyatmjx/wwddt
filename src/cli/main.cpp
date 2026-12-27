@@ -116,8 +116,10 @@ int run_sync_service(const SyncOptions& options, bool json) {
     item.set("account", JsonValue::make_string(probe.redacted_account_id));
     item.set("profile_match", JsonValue::make_string(probe.profile_match));
     item.set("schema_fingerprint", JsonValue::make_string(probe.schema_fingerprint));
+    item.set("status", JsonValue::make_string(probe.sync_status()));
     item.set("degraded", JsonValue::make_bool(probe.any_degraded()));
-    if (!json) std::cout << probe.redacted_account_id << " " << probe.profile_match;
+    if (!json) std::cout << probe.redacted_account_id << " " << probe.profile_match
+                         << " status=" << probe.sync_status();
     auto metric = [&](const char* name, std::size_t n) {
       if (!json) std::cout << " " << name << "=" << n;
       item.set(name, JsonValue::make_int(static_cast<std::int64_t>(n)));
@@ -1081,18 +1083,16 @@ int cmd_sync(const std::vector<std::string>& args) {
               status = "degraded";
               any_degraded = true;
             }
-            auto integ_res = MirrorWriter::verify_mirror(
-                mirror_path, db.kind == SourceDbKind::MessageFts);
-            if (!integ_res.ok()) {
-              status = "degraded";
-              integrity_status = "error";
-              err_detail = integ_res.error().message;
-              any_degraded = true;
-            } else if (integ_res.value().checked) {
-              integrity_status = integ_res.value().ok ? "ok" : "failed";
-              if (!integ_res.value().ok) {
-                status = "degraded";
-                err_detail = "SQLite integrity_check failed: " + integ_res.value().detail;
+            auto integ_res = MirrorWriter::verify_mirror(mirror_path);
+            if (!integ_res || !integ_res.value().ok) {
+              status = "failed";
+              integrity_status = "failed";
+              err_detail = "SQLite integrity_check failed";
+              any_io_err = true;
+            } else {
+              integrity_status = integ_res.value().status();
+              if (integ_res.value().index_gaps) {
+                if (!stats.wal_truncated) status = integrity_status;
                 any_degraded = true;
               }
             }
@@ -1320,7 +1320,7 @@ int cmd_media(const std::vector<std::string>& args) {
       return usage("Invalid --kind (expected image|voice|video|file|sticker)");
     }
     if (!filter.variant.empty() && !is_valid_media_variant(filter.variant)) {
-      return usage("Invalid --variant (expected original|thumbnail)");
+      return usage("Invalid --variant (expected original|thumbnail|hd)");
     }
 
     auto store = Store::open_readonly(store_dir / "store.db");

@@ -10,7 +10,7 @@
     - **Linux**: `$XDG_CONFIG_HOME/wxdt/keys.json` (enforces `0700` directory / `0600` file; rejects overly permissive modes).
     - **Windows**: `%APPDATA%\wxdt\keys.bin` encrypted with DPAPI (current-user scope, `CryptProtectData`) and current-user-only DACL.
 - **Decryption Engine (`wxdt_core`)**:
-  - SQLCipher 4 `PageCodec`: 4096-byte pages, HMAC-SHA512 verification (with little-endian page number), AES-256-CBC decryption, Page 1 SQLite header restoration, 80-byte reserve zeroing.
+  - SQLCipher 4 `PageCodec`: 4096-byte pages, HMAC-SHA512 verification (with little-endian page number), AES-256-CBC decryption, Page 1 SQLite header restoration, 80-byte reserve zeroing. SQLite reserves the page at byte offset `0x40000000` (page 262145). Only an entirely zero-filled page at that position passes through unchanged. Nonzero lock pages and all other pages require a valid HMAC. The same rule applies to committed WAL frames and incremental patches.
   - `WalReplayer`: SQLite WAL parsing (both `0x377f0682` and `0x377f0683` checksum endianness), salt generation checks, cumulative checksum verification, commit-boundary replay, latest-page deduplication, and non-fatal truncation of torn/corrupted tails.
   - `SnapshotReader`: shared read-only file access (`FILE_SHARE_READ|WRITE|DELETE` on Windows; never opens source DBs with SQLite), pre/post fingerprint verification, and exponential backoff retry.
   - `MirrorWriter`: atomic full mirror materialization with commit page-count truncation, minimal HMAC-diff incremental page patching, and SQLite3 `PRAGMA integrity_check` verification.
@@ -45,22 +45,33 @@ wxdt sync --root /path/to/xwechat_files --out /private/wxdt
 
 - **Storage.** The default cache is `$XDG_CACHE_HOME/wxdt` or `~/.cache/wxdt` on Linux and `%LOCALAPPDATA%\wxdt` on Windows. Override with `WXDT_CACHE_DIR` or `--out DIR` on sync and P2 query commands. Use a dedicated directory outside the source account. Both `store.db` and `mirror/<account>/...` contain **plaintext**. Use private permissions (0700 directories and 0600 files on Linux, current-user ACLs on Windows), full-disk encryption and backup exclusions. Keep query output private.
 - **Probe.** `doctor --probe [--root PATH] [--keystore DIR] [--out DIR]` always emits structural JSON. It uses temporary private mirrors, removes them on normal return and leaves the store untouched. It reports redacted accounts, schema fingerprints, candidate bindings, missing and unknown columns, table and index patterns, row-count ranges, type histograms and format counts. No message bodies or raw prefixes appear in the report. See the [Windows verification checklist](P2-PROFILE.md). All current mappings are provisional.
-- **Sync.** `sync --root PATH [--out DIR] [--keystore DIR] [--full] [--json]` processes contact, session and numbered message databases. It rebuilds plaintext snapshots with P1 on every run. At the row level, first sync and `--full` read all rows. Other runs refresh metadata and read new message IDs plus the last 200 prior rows per table. Only new or changed rows go through normalization. Use `--full` for older edits. This is an upsert archive, so existing history survives source deletions. Store writes and checkpoints commit together per account. Unavailable sources and incompatible tables are skipped and reported. `--mirror-only` retains the P1 output layout.
+- **Sync.** `sync --root PATH [--out DIR] [--keystore DIR] [--full] [--json]` processes contact, session and both numbered message shard families (`message/message_N.db` and `message/biz_message_N.db`, decimal N). The default profile prefers the column names reported by the Windows community, including `packed_info_data`. These findings still need local verification. It rebuilds plaintext snapshots with P1 on every run. At the row level, first sync and `--full` read all rows. Other runs refresh metadata and read new message IDs plus the last 200 prior rows per table. Only new or changed rows go through normalization. Use `--full` for older edits. This is an upsert archive, so existing history survives source deletions. Store writes and checkpoints commit together per account. Unavailable sources and incompatible tables are skipped and reported. `--mirror-only` retains the P1 output layout.
 - **Queries.** All three commands use the read-only store, support `--json`, `--out DIR` and `--account ID`, and need no key. `sessions [--limit N]` returns most recent conversations first. `contacts [--search TEXT]` uses literal substring matching. Both return JSON arrays. `show <conv_id> [--limit N] [--before CURSOR]` returns the newest page in chronological order. Use `next_cursor` while `has_more` is true. Default page size is 50. Specify the account ID from sessions if multiple accounts have the same conversation. Revoked messages retain previously synced content.
 - **Limits.** Unmatched tables appear as `orphan:<hash>` until metadata resolves them. Unsupported compression is flagged with the byte count. XML is limited to 256 KiB, depth 32 and 4096 elements. Failed parsing keeps the original text.
+
+### Mirror integrity
+
+`doctor --probe`, `sync` and `sync --mirror-only` check plaintext mirrors. The message index files `message_fts.db` and `biz_message_fts.db` participate in verification only. Ordinary mirrors receive a whole-database `PRAGMA integrity_check` regardless of filename.
+
+If the schema declares an FTS5 virtual table with `MMFtsTokenizer`, wxdt runs a separate `PRAGMA integrity_check(table)` for every physical table, including FTS5 shadow tables. This requires SQLite 3.33 or later. A successful check yields `complete_with_index_gaps` (exit 5). The virtual index, cross-table page ownership and freelist remain unverified. A failed physical check yields `failed` (exit 4) and excludes that source from ingestion. Other readable sources can still sync.
+
+Check `accounts[].databases[].integrity_check` in `doctor --probe` or `databases[].integrity_check` in `sync --mirror-only --json`. The account status also appears in `sync --json` and `/api/v1/status` under `watch[].status`. Watch counts an index gap alone as a completed sync and keeps processing changes. The separate wxdt search index has its own `search_degraded` flag.
 
 ## Local media indexing, decoding and extraction
 
 `wxdt` is strictly offline: it **never** fetches missing media from WeChat servers or CDNs. During `sync` (and `watch` / `serve`), `wxdt` extracts media references from message XML/fields, safely resolves candidate paths inside the account directory (rejecting `..` traversal and symlinks/reparse points escaping the account root), and inspects only `stat` metadata plus bounded file headers/tails without full-reading large files.
 
-Run `sync --full` once when upgrading a pre-P5 store to index older messages. Subsequent syncs check indexed paths even when the message text is unchanged. If only a media file changes, `watch` and `serve` pick it up on the next database-triggered sync or periodic reconciliation. Run `sync` to refresh immediately.
+Run `sync --full` once after upgrading to rebuild older media references from the source rows. Subsequent syncs check indexed paths even when the message text is unchanged. If only a media file changes, `watch` and `serve` pick it up on the next database-triggered sync or periodic reconciliation. Run `sync` to refresh immediately.
 
-The directory and filename rules in `MediaProfile::wechat4_default()` are provisional. They cover candidates such as `msg/attach`, `msg/video`, `msg/file`, `msg/voice`, `msg/emoji`, `business` and `FileStorage/*`. Fallback filename lookup scans up to four levels and 16,384 entries per account. A `missing` result can also mean the layout is unknown or the scan limit was reached.
+For images, wxdt first tries `msg/attach/<md5(username)>/<YYYY-MM>/Img/<hash>.dat`, using the UTF-8 conversation username and the message month in local time. The siblings `<hash>_t.dat` and `<hash>_h.dat` have separate `thumbnail` and `hd` IDs. The provisional parser looks for up to 16 distinct runs of exactly 32 ASCII hex digits in the binary `packed_info_data` and matches them against local filenames. The XML `md5` is a CDN content digest and is ignored for local lookup. The binary structure and month boundaries still need local verification.
+
+If no candidate matches, wxdt tries local paths, filenames and bounded directory lookup. The directory and filename rules in `MediaProfile::wechat4_default()` are provisional. They cover candidates such as `msg/attach`, `msg/video`, `msg/file`, `msg/voice`, `msg/emoji`, `business` and `FileStorage/*`. Fallback filename lookup scans up to four levels and 16,384 entries per account. A `missing` result can also mean the layout is unknown or the scan limit was reached.
 
 For files larger than the default 64 KiB header window, the cache key and ETag use the size, header, last 4 KiB, account, relative path and modification time. An edit that preserves all these values can go undetected. The decoded files in `media_cache/` contain plaintext and need the same protection as `store.db`.
 
 ```bash
 wxdt media list --store-dir /private/wxdt --json
+wxdt media list --variant hd --store-dir /private/wxdt --json
 wxdt media list --conv example_id --state available --store-dir /private/wxdt --json
 wxdt media extract <MEDIA_ID> --out /private/photo.jpg --store-dir /private/wxdt
 wxdt media extract <VOICE_MEDIA_ID> --format wav --out /private/clip.wav --store-dir /private/wxdt --force
@@ -68,12 +79,12 @@ wxdt media extract <VOICE_MEDIA_ID> --format wav --out /private/clip.wav --store
 
 ### Media states
 
-Each indexed item in `store.db` (`media` table, with `kind` in `image|voice|video|file|sticker` and `variant` in `original|thumbnail`) tracks one of six explicit states. State transitions when local files appear, disappear or change on subsequent syncs emit `media.updated` events to the durable event log and SSE stream:
+Each indexed item in `store.db` (`media` table, with `kind` in `image|voice|video|file|sticker` and `variant` in `original|thumbnail|hd`) tracks one of six explicit states. State transitions when local files appear, disappear or change on subsequent syncs emit `media.updated` events to the durable event log and SSE stream:
 
 | State | Meaning |
 |---|---|
 | `available` | Local file exists and header/structure validation (or transcoding support) succeeded |
-| `thumbnail_only` | Original file is absent locally, but a usable `thumbnail` variant exists locally |
+| `thumbnail_only` | Only a usable `thumbnail` exists locally |
 | `missing` | No local file exists under the account directory (never fetched over the network) |
 | `key_missing` | Suspected WeChat 4.x V4 AES-encrypted `.dat` header (`\x07\x08V1\x08\x07` / `V2` etc.); no key guessing is attempted |
 | `unsupported` | Unrecognized container format, or SILK/AMR voice when system `ffmpeg` is unavailable |
@@ -150,7 +161,7 @@ Use HTTP/1.1 GET with the actual host and port, for example `Host: 127.0.0.1:POR
 | `/api/v1/conversations/{id}/messages` | `limit`, `before`, `account` | `messages` in chronological order within each page. Supply `account` for ambiguous IDs |
 | `/api/v1/search` | Required `q`, optional `conv`, `sender`, `from`, `to`, `type`, `limit`, `cursor` | `hits`, snippets, `mode`, `degraded`. Same time and short-query restrictions as CLI search |
 | `/api/v1/media/{id}` | Optional `transcode=ogg\|wav` (voice) | Supports `GET` and `HEAD`, `Range` (`206` / `416`), `ETag` / `If-None-Match` (`304`), real `Content-Type` (on-demand `.dat` decode cached in `<cache>/media_cache/<content_hash>`). Returns `404` (`missing` / `thumbnail_only`) or `409` (`key_missing` / `unsupported` / `decode_failed`) JSON when unavailable |
-| `/api/v1/status` | None | `watch` with per-account sync times, counters and errors, `min_cursor`, `max_cursor`, `degraded`, `search_degraded` |
+| `/api/v1/status` | None | `watch` with per-account status, sync times, counters and errors, `min_cursor`, `max_cursor`, `degraded`, `search_degraded` |
 | `/api/v1/events` | Optional integer `cursor` | SSE stream |
 
 URL-encode path segments and parameter values. Paginated JSON results carry `has_more` and `next_cursor`. Pass the opaque value back as `cursor` or as `before` for a timeline. Keep filters unchanged. The default page size is 50 and the allowed range is 1 through 1000.
@@ -240,5 +251,5 @@ Or run the test runner binary directly (all suites, or a single suite such as `w
 | `0` | Success |
 | `2` | CLI usage error (including forbidden command-line key arguments) |
 | `3` | Key / KeyStore error (no match, missing key, HMAC failure, insecure keystore permissions) |
-| `4` | Source unreadable (root/account not found, permission denied, unstable snapshot, unsupported format) |
-| `5` | Completed with degradation (e.g., partial source failure, missing required fields, WAL tail truncation or mirror integrity failure) |
+| `4` | Source unreadable (root/account not found, permission denied, unstable snapshot, unsupported format or failed mirror integrity check) |
+| `5` | Completed with degradation (e.g., partial source failure, missing required fields, WAL tail truncation or `complete_with_index_gaps`) |

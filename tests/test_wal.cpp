@@ -12,6 +12,46 @@ namespace wxdt::test {
 
 namespace {
 
+void test_sparse_lock_page() {
+  static_assert(kLockBytePage == 262145);
+  const auto salt = make_test_salt(12);
+  auto key = derive_key_from_raw(make_test_raw_key(11), salt);
+  WXDT_CHECK(key.ok());
+  // Inject a sparse logical database via WAL frames. The commit spans 262146
+  // pages but only the first page and the three boundary pages need storage.
+  constexpr auto end = kLockBytePage + 1;
+  const std::vector<std::uint8_t> zero(CipherParams::kPageSize);
+  const auto after = make_synthetic_plain_page(end, 33, 0, end);
+  SyntheticWalBuilder wal(kWalMagicLittleEndian, 123, 456);
+  for (auto page : {1u, kLockBytePage - 1}) {
+    wal.append_plain_frame(page, 0, make_synthetic_plain_page(page, 22, 0, end),
+                           key.value(), salt, 7);
+  }
+  wal.append_encrypted_frame(kLockBytePage, 0, zero);
+  wal.append_plain_frame(end, end, after, key.value(), salt, 8);
+  auto replay = WalReplayer::replay(wal.bytes(), key.value());
+  WXDT_CHECK(replay && replay.value().commit_db_pages() == end);
+  WXDT_CHECK(replay.value().pages.at(kLockBytePage) == zero);
+  WXDT_CHECK(replay.value().pages.at(end) == after);
+
+  // Rebuild the WAL checksum for every bad frame so failures come from page validation.
+  for (auto offset : {0u, 4016u, 4095u}) {
+    auto bad = zero;
+    bad[offset] = 1;
+    wal.append_encrypted_frame(kLockBytePage, end, bad);
+    auto rejected = WalReplayer::replay(wal.bytes(), key.value());
+    WXDT_CHECK(!rejected && rejected.error().code == ErrorCode::HmacMismatch);
+    WXDT_CHECK_EQ(rejected.error().page_no, kLockBytePage);
+  }
+  wal.append_plain_frame(kLockBytePage, end, after, key.value(), salt, 9);
+  auto valid = WalReplayer::replay(wal.bytes(), key.value());
+  WXDT_CHECK(valid && valid.value().pages.at(kLockBytePage) == after);
+  wal.append_encrypted_frame(end, end, zero);
+  auto ordinary = WalReplayer::replay(wal.bytes(), key.value());
+  WXDT_CHECK(!ordinary && ordinary.error().code == ErrorCode::HmacMismatch);
+  WXDT_CHECK_EQ(ordinary.error().page_no, end);
+}
+
 void run_multi_commit_dedup_and_uncommitted_tail_test(std::uint32_t wal_magic) {
   const auto salt = make_test_salt(0x11u);
   const auto raw_key = make_test_raw_key(0x22u);
@@ -179,6 +219,7 @@ void test_old_generation_salt_frames_discarded_and_mirror_truncates_db_pages() {
 }  // namespace
 
 void register_wal_tests() {
+  register_test("wal", "sparse_lock_byte_boundary", test_sparse_lock_page);
   register_test("wal", "both_magic_endianness_multi_commit_and_uncommitted_tail",
                 test_both_magic_endianness_multi_commit_and_uncommitted_tail);
   register_test("wal", "torn_tail_frame_non_fatal_truncation",

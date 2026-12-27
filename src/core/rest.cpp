@@ -421,6 +421,7 @@ Response dispatch(Watcher& watcher,
       const auto& h = pair.second;
       auto row = J::make_object();
       row.set("account_id", J::make_string(pair.first));
+      row.set("status", J::make_string(h.status));
       row.set("last_sync", J::make_string(h.last_sync));
       row.set("last_error", J::make_string(h.last_error));
       row.set("failures", J::make_int(h.failures));

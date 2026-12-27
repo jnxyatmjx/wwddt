@@ -13,6 +13,9 @@ inline constexpr char kSqliteHeaderMagic[16] = {
     'S', 'Q', 'L', 'i', 't', 'e', ' ', 'f',
     'o', 'r', 'm', 'a', 't', ' ', '3', '\0'};
 
+// SQLite never allocates the page containing PENDING_BYTE to a B-tree.
+inline constexpr std::uint32_t kLockBytePage = 0x40000000u / CipherParams::kPageSize + 1;
+
 class PageCodec {
  public:
   // Extracts the 16-byte plaintext SQLCipher salt from Page 1 [0..16).
@@ -36,7 +39,8 @@ class PageCodec {
       Span<const std::uint8_t> encrypted_page,
       const DerivedKey& key);
 
-  // Verifies HMAC, decrypts AES-256-CBC ciphertext, restores "SQLite format 3\0" on Page 1,
+  // Passes through only an entirely zero-filled SQLite lock page. Otherwise
+  // verifies HMAC, decrypts AES-256-CBC ciphertext, restores "SQLite format 3\0" on Page 1,
   // and zeroes the trailing 80-byte reserve region [4016..4096).
   static Result<void> decrypt_page(
       std::uint32_t page_no,

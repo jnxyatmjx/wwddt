@@ -1,17 +1,14 @@
 #include "core/mirror_writer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
-#include <cstring>
 #include <thread>
 
 #include "core/page_codec.h"
 #include "core/platform.h"
+#include "core/sqlite_db.h"
 #include "core/wal_replayer.h"
-
-#if WXDT_HAVE_SQLITE3
-#include <sqlite3.h>
-#endif
 
 namespace wxdt {
 
@@ -26,6 +23,25 @@ bool is_supported_sqlite_header_page_size(const std::uint8_t* page1) noexcept {
 }
 
 }  // namespace
+
+Result<bool> MirrorWriter::materialize_page(
+    std::uint32_t page_no, Span<const std::uint8_t> encrypted, const DerivedKey& key,
+    Span<std::uint8_t> plain, PageHmac& next, const PageHmac* previous) {
+  if (page_no == 0 || plain.size() != CipherParams::kPageSize) {
+    return Error{ErrorLayer::Engine, ErrorCode::InvalidArgument, "Invalid mirror page or buffer"};
+  }
+  auto tag = PageCodec::extract_page_hmac(encrypted);
+  if (!tag) return tag.error();
+  const bool changed = !previous || *previous != tag.value();
+  // A body edit can leave the lock page's zero trailer intact. Recheck this
+  // page even when its trailer matches, including nonzero encrypted versions.
+  if (changed || page_no == kLockBytePage || tag.value() == PageHmac{}) {
+    auto decoded = PageCodec::decrypt_page(page_no, encrypted, key, plain);
+    if (!decoded) return decoded.error();
+  }
+  next = tag.value();
+  return changed;
+}
 
 Result<MirrorStats> MirrorWriter::materialize_full(
     const std::filesystem::path& source_db_path,
@@ -77,7 +93,7 @@ Result<MirrorStats> MirrorWriter::materialize_full(
 
     std::vector<std::uint8_t> mirror_bytes(
         static_cast<std::size_t>(final_pages) * CipherParams::kPageSize, 0);
-    std::vector<std::array<std::uint8_t, CipherParams::kHmacSize>> page_hmacs(final_pages);
+    std::vector<PageHmac> page_hmacs(final_pages);
 
     bool hmac_failed_this_attempt = false;
     for (std::uint32_t page_no = 1; page_no <= final_pages; ++page_no) {
@@ -96,17 +112,11 @@ Result<MirrorStats> MirrorWriter::materialize_full(
         continue;
       }
 
-      auto hmac_ext = PageCodec::extract_page_hmac(enc_page);
-      if (!hmac_ext.ok()) {
-        return hmac_ext.error();
-      }
-      page_hmacs[page_no - 1] = hmac_ext.value();
-
       Span<std::uint8_t> out_page(
           mirror_bytes.data() +
               static_cast<std::size_t>(page_no - 1) * CipherParams::kPageSize,
           CipherParams::kPageSize);
-      auto dec_res = PageCodec::decrypt_page(page_no, enc_page, key, out_page);
+      auto dec_res = materialize_page(page_no, enc_page, key, out_page, page_hmacs[page_no - 1]);
       if (!dec_res.ok()) {
         if (dec_res.error().code == ErrorCode::HmacMismatch) {
           ++cumulative_hmac_failures;
@@ -151,6 +161,7 @@ Result<MirrorStats> MirrorWriter::materialize_full(
 
     stats.hmac_failures = cumulative_hmac_failures;
     if (out_checkpoint != nullptr) {
+      out_checkpoint->integrity_status.clear();
       out_checkpoint->fingerprint = snap.fingerprint;
       out_checkpoint->output_pages = final_pages;
       out_checkpoint->page_hmacs = std::move(page_hmacs);
@@ -190,7 +201,7 @@ Result<IncrementalDelta> MirrorWriter::apply_incremental(
   }
   const RawSnapshot& snap = snap_res.value();
 
-  if (snap.fingerprint == prev_checkpoint.fingerprint) {
+  if (snap.fingerprint == prev_checkpoint.fingerprint && prev_checkpoint.output_pages < kLockBytePage) {
     IncrementalDelta delta;
     delta.changed_pages = 0;
     delta.total_pages = prev_checkpoint.output_pages;
@@ -221,7 +232,7 @@ Result<IncrementalDelta> MirrorWriter::apply_incremental(
   std::vector<std::uint8_t> mirror_bytes = std::move(existing_mirror_res.value());
   mirror_bytes.resize(static_cast<std::size_t>(final_pages) * CipherParams::kPageSize, 0);
 
-  std::vector<std::array<std::uint8_t, CipherParams::kHmacSize>> next_hmacs(final_pages);
+  std::vector<PageHmac> next_hmacs(final_pages);
   std::uint32_t changed_pages = 0;
 
   for (std::uint32_t page_no = 1; page_no <= final_pages; ++page_no) {
@@ -239,28 +250,16 @@ Result<IncrementalDelta> MirrorWriter::apply_incremental(
       continue;
     }
 
-    auto hmac_res = PageCodec::extract_page_hmac(enc_page);
-    if (!hmac_res.ok()) {
-      return hmac_res.error();
-    }
-    next_hmacs[page_no - 1] = hmac_res.value();
-
-    const bool same_hmac =
-        (page_no <= prev_checkpoint.output_pages) &&
-        (prev_checkpoint.page_hmacs[page_no - 1] == next_hmacs[page_no - 1]);
-    if (same_hmac) {
-      continue;
-    }
-
     Span<std::uint8_t> out_page(
         mirror_bytes.data() +
             static_cast<std::size_t>(page_no - 1) * CipherParams::kPageSize,
         CipherParams::kPageSize);
-    auto dec_res = PageCodec::decrypt_page(page_no, enc_page, key, out_page);
-    if (!dec_res.ok()) {
-      return dec_res.error();
-    }
-    ++changed_pages;
+    const auto* previous = page_no <= prev_checkpoint.output_pages
+                               ? &prev_checkpoint.page_hmacs[page_no - 1] : nullptr;
+    auto applied = materialize_page(page_no, enc_page, key, out_page,
+                                    next_hmacs[page_no - 1], previous);
+    if (!applied) return applied.error();
+    if (applied.value()) ++changed_pages;
   }
 
   if (wal_idx.commit_db_pages > 0 && final_pages >= 1) {
@@ -291,75 +290,119 @@ Result<IncrementalDelta> MirrorWriter::apply_incremental(
   return delta;
 }
 
-Result<IntegrityReport> MirrorWriter::verify_mirror(
-    const std::filesystem::path& mirror_path,
-    bool is_fts_db) {
-  IntegrityReport report;
-  if (is_fts_db) {
-    report.checked = false;
-    report.skipped = true;
-    report.ok = true;
-    report.detail = "Exempted FTS database with custom tokenizer";
-    return report;
-  }
+namespace {
 
-#if WXDT_HAVE_SQLITE3
-  sqlite3* db = nullptr;
-  const std::string path_utf8 = path_to_utf8(mirror_path);
-  const int open_rc = sqlite3_open_v2(path_utf8.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
-  if (open_rc != SQLITE_OK) {
-    const std::string msg = db != nullptr ? sqlite3_errmsg(db) : "sqlite3_open_v2 failed";
-    if (db != nullptr) {
-      sqlite3_close(db);
+// Inspect only virtual table declarations (rootpage=0). Read the tokenizer
+// option as tokens so names, quoted column text and comments cannot opt a
+// normal database into a weaker check.
+std::string next_sql_token(std::string_view& sql) {
+  while (!sql.empty()) {
+    if (std::isspace(static_cast<unsigned char>(sql.front()))) {
+      sql.remove_prefix(1);
+    } else if (sql.substr(0, 2) == "--") {
+      sql.remove_prefix(std::min(sql.find('\n'), sql.size()));
+    } else if (sql.substr(0, 2) == "/*") {
+      const auto end = sql.find("*/", 2);
+      sql.remove_prefix(end == sql.npos ? sql.size() : end + 2);
+    } else {
+      break;
     }
-    return Error{ErrorLayer::Engine, ErrorCode::IoError,
-                 "Failed to open mirror for integrity_check: " + msg};
   }
-
-  sqlite3_stmt* stmt = nullptr;
-  const int prep_rc =
-      sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, nullptr);
-  if (prep_rc != SQLITE_OK || stmt == nullptr) {
-    const std::string msg = sqlite3_errmsg(db);
-    sqlite3_close(db);
-    report.checked = true;
-    report.skipped = false;
-    report.ok = false;
-    report.detail = msg;
-    return report;
+  if (sql.empty()) return {};
+  const char first = sql.front();
+  std::string token;
+  if (first == '\'' || first == '"' || first == '[' || first == '`') {
+    const char quote = first == '[' ? ']' : first;
+    sql.remove_prefix(1);
+    while (!sql.empty()) {
+      const char c = sql.front();
+      sql.remove_prefix(1);
+      if (c == quote) {
+        if (sql.empty() || sql.front() != quote) break;
+        sql.remove_prefix(1);
+      }
+      token += c;
+    }
+  } else {
+    std::size_t n = 0;
+    while (n < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[n])) ||
+                              sql[n] == '_')) ++n;
+    if (!n) ++n;
+    token = sql.substr(0, n);
+    sql.remove_prefix(n);
   }
+  for (auto& c : token) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return token;
+}
 
-  std::vector<std::string> rows;
-  int step_rc = SQLITE_OK;
-  while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-    const unsigned char* txt = sqlite3_column_text(stmt, 0);
-    rows.emplace_back(txt != nullptr ? reinterpret_cast<const char*>(txt) : "");
+bool uses_mm_tokenizer(std::string_view sql) {
+  if (next_sql_token(sql) != "create" || next_sql_token(sql) != "virtual" ||
+      next_sql_token(sql) != "table") return false;
+  next_sql_token(sql);  // sqlite_master stores the unqualified table name.
+  if (next_sql_token(sql) != "using" || next_sql_token(sql) != "fts5" ||
+      next_sql_token(sql) != "(") return false;
+  while (!sql.empty()) {
+    if (next_sql_token(sql) != "tokenize" || next_sql_token(sql) != "=") continue;
+    const auto value = next_sql_token(sql);
+    std::string_view spec = value;
+    return next_sql_token(spec) == "mmftstokenizer";
   }
-  const std::string step_err = (step_rc != SQLITE_DONE) ? sqlite3_errmsg(db) : "";
-  sqlite3_finalize(stmt);
-  sqlite3_close(db);
+  return false;
+}
 
+bool check_integrity(const SqliteDb& db, const std::string& pragma) {
+  auto statement = db.prepare(pragma);
+  if (!statement) return false;
+  auto& stmt = statement.value();
+  auto row = stmt.step();
+  if (!row || !row.value() || stmt.column_text(0) != "ok") return false;
+  row = stmt.step();
+  return row && !row.value();
+}
+
+}  // namespace
+
+Result<IntegrityReport> MirrorWriter::verify_mirror(
+    const std::filesystem::path& mirror_path, bool /*is_fts_db*/) {
+  auto opened = SqliteDb::open_readonly(mirror_path);
+  if (!opened) return opened.error();
+  const auto& db = opened.value();
+  IntegrityReport report;
   report.checked = true;
-  report.skipped = false;
-  if (!step_err.empty()) {
-    report.ok = false;
-    report.detail = step_err;
+  report.ok = false;
+  report.detail = "Cannot enumerate mirror schema";
+  auto schema = db.prepare("SELECT name, rootpage, sql FROM sqlite_master WHERE type='table'");
+  if (!schema) return report;
+  bool private_fts = false;
+  std::vector<std::string> physical;
+  for (;;) {
+    auto row = schema.value().step();
+    if (!row) return report;
+    if (!row.value()) break;
+    if (schema.value().column_int64(1) > 0) {
+      // Includes WITHOUT ROWID tables, SQLite internal tables and all FTS shadows.
+      physical.push_back(schema.value().column_text(0));
+    } else if (uses_mm_tokenizer(schema.value().column_text(2))) {
+      private_fts = true;
+    }
+  }
+
+  if (private_fts) {
+    report.detail = "Physical table integrity_check failed";
+    if (physical.empty() || sqlite3_libversion_number() < 3033000) return report;
+    for (const auto& name : physical) {
+      if (!check_integrity(db, "PRAGMA main.integrity_check(" + sqlite_quote_ident(name) + ")")) {
+        return report;
+      }
+    }
+    report.index_gaps = true;
+  } else if (!check_integrity(db, "PRAGMA main.integrity_check")) {
+    report.detail = "Database integrity_check failed";
     return report;
   }
-  report.ok = (rows.size() == 1 && rows[0] == "ok");
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    if (i > 0) report.detail.append("; ");
-    report.detail.append(rows[i]);
-  }
-  return report;
-#else
-  (void)mirror_path;
-  report.checked = false;
-  report.skipped = true;
   report.ok = true;
-  report.detail = "SQLite3 not compiled in";
+  report.detail = report.status();
   return report;
-#endif
 }
 
 }  // namespace wxdt

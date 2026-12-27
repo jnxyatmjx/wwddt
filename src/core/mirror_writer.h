@@ -25,11 +25,15 @@ struct MirrorStats {
   SourceFingerprint fingerprint;
 };
 
+using PageHmac = std::array<std::uint8_t, CipherParams::kHmacSize>;
+
 struct MirrorCheckpoint {
   SourceFingerprint fingerprint;
   std::uint32_t output_pages = 0;
   // 0-indexed by (page_no - 1): 64-byte encrypted page HMAC of each effective mirror page.
-  std::vector<std::array<std::uint8_t, CipherParams::kHmacSize>> page_hmacs;
+  std::vector<PageHmac> page_hmacs;
+  // Empty until the resulting mirror has been checked.
+  std::string integrity_status;
 };
 
 struct IncrementalDelta {
@@ -39,18 +43,34 @@ struct IncrementalDelta {
   MirrorCheckpoint checkpoint;
 };
 
+inline constexpr char kIndexGapsStatus[] = "complete_with_index_gaps";
+
 struct IntegrityReport {
   bool checked = false;
   bool skipped = false;
   bool ok = true;
   std::string detail;
+  bool index_gaps = false;
+
+  const char* status() const noexcept {
+    if (!checked) return "skipped";
+    if (!ok) return "failed";
+    return index_gaps ? kIndexGapsStatus : "ok";
+  }
 };
 
 class MirrorWriter {
  public:
+  // Apply one effective page supplied by the main DB or committed WAL. If
+  // previous is set, plain must contain the corresponding base mirror page.
+  // Returns true for a new or changed page.
+  static Result<bool> materialize_page(
+      std::uint32_t page_no, Span<const std::uint8_t> encrypted, const DerivedKey& key,
+      Span<std::uint8_t> plain, PageHmac& next, const PageHmac* previous = nullptr);
+
   // Full plaintext mirror materialization:
   // - Captures consistent main DB + WAL snapshot (with tear/HMAC retry)
-  // - Verifies HMAC and decrypts every effective page (WAL committed frames override main DB)
+  // - Applies PageCodec to each effective page (committed WAL overrides main DB)
   // - Truncates/extends to WAL commit page count and updates SQLite header [28..32)
   // - Atomically writes mirror_out_path via temporary file + rename / MoveFileExW
   static Result<MirrorStats> materialize_full(
@@ -63,7 +83,7 @@ class MirrorWriter {
 
   // Minimal page-level incremental mirror patch:
   // Compares trailing 64-byte encrypted page HMACs against prev_checkpoint and
-  // decrypts only pages whose HMAC changed (or newly added pages), then atomically updates mirror_path.
+  // rechecks the lock page, new pages, changed tags and zero tags before atomic replacement.
   static Result<IncrementalDelta> apply_incremental(
       const std::filesystem::path& source_db_path,
       const DerivedKey& key,
@@ -71,8 +91,8 @@ class MirrorWriter {
       const std::filesystem::path& mirror_path,
       const SnapshotOptions& snap_opts = {});
 
-  // Runs SQLite3 PRAGMA integrity_check on a materialized plaintext mirror when SQLite3
-  // was found at build time (exempts FTS databases with private tokenizers when exclude_fts=true).
+  // A legacy filename hint cannot exempt a database. Only a declared FTS5
+  // MMFtsTokenizer table selects per-physical-table verification.
   static Result<IntegrityReport> verify_mirror(
       const std::filesystem::path& mirror_path,
       bool is_fts_db = false);

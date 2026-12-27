@@ -144,10 +144,10 @@ void test_sqlite_mirror_integrity_check() {
   WXDT_CHECK_MSG(rep.value().ok, rep.value().detail);
   WXDT_CHECK_EQ(rep.value().detail, std::string("ok"));
 
-  // FTS exemption check
+  // A filename hint alone must never exempt a database.
   auto fts_rep = MirrorWriter::verify_mirror(mir_path, true);
   WXDT_CHECK(fts_rep.ok());
-  WXDT_CHECK(fts_rep.value().skipped);
+  WXDT_CHECK(fts_rep.value().checked && !fts_rep.value().skipped && !fts_rep.value().index_gaps);
   WXDT_CHECK(fts_rep.value().ok);
 
   // Corrupted B-tree page on mirror -> integrity_check must report ok == false.
@@ -159,6 +159,8 @@ void test_sqlite_mirror_integrity_check() {
   WXDT_CHECK(bad_rep.ok());
   WXDT_CHECK(bad_rep.value().checked);
   WXDT_CHECK(!bad_rep.value().ok);
+  auto named_fts = MirrorWriter::verify_mirror(bad_path, true);
+  WXDT_CHECK(named_fts && !named_fts.value().ok);
 #endif
 }
 

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 
+#include "core/mirror_writer.h"
 #include "core/platform.h"
 #include "core/span.h"
 
@@ -336,14 +337,21 @@ bool SchemaProfile::accepts(const SourceDb& source) const {
   const auto path = ascii_lower(source.relative_path);
   if (source.kind == SourceDbKind::Contact) return path == contact_path;
   if (source.kind == SourceDbKind::Session) return path == session_path;
-  if (source.kind != SourceDbKind::Message ||
-      path.size() <= message_path_prefix.size() + message_path_suffix.size() ||
-      path.rfind(message_path_prefix, 0) != 0 ||
-      path.substr(path.size() - message_path_suffix.size()) != message_path_suffix) {
+  if ((source.kind != SourceDbKind::Message && source.kind != SourceDbKind::MessageFts) ||
+      path.size() <= message_path_suffix.size()) {
     return false;
   }
-  return path.find_first_not_of("0123456789", message_path_prefix.size()) ==
-         path.size() - message_path_suffix.size();
+  const auto end = path.size() - message_path_suffix.size();
+  if (path.compare(end, message_path_suffix.size(), message_path_suffix) != 0) return false;
+  for (const auto& prefix : message_path_prefixes) {
+    if (prefix.size() >= end || path.rfind(prefix, 0) != 0) continue;
+    if (source.kind == SourceDbKind::MessageFts) {
+      if (path.compare(prefix.size(), end - prefix.size(), "fts") == 0) return true;
+    } else if (path.find_first_not_of("0123456789", prefix.size()) == end) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool SchemaProfile::is_official(std::string_view username) const {
@@ -360,7 +368,7 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
     // 【需探查】库路径、分片数字序号（较大视为较新）、时间单位、自发标志和群前缀。
     p.contact_path = "contact/contact.db";
     p.session_path = "session/session.db";
-    p.message_path_prefix = "message/message_";
+    p.message_path_prefixes = {"message/message_", "message/biz_message_"};
     p.message_path_suffix = ".db";
     p.millis_threshold = 1000000000000LL;
     p.self_sender_value = 1;
@@ -550,6 +558,7 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
     msg_tbl.candidates = {"Msg_"};
     msg_tbl.table_required = true;
     msg_tbl.probe_note = "【需探查】消息分表前缀模式 Msg_<md5(username)> 及列结构";
+    // 社区 Windows 真机报告中的列名优先，保留旧别名，仍待本机复核。
     msg_tbl.fields = {
         // 【需探查】 分片表内单调自增主键 local_id
         {"local_id", {"local_id", "localId", "mesLocalID", "msg_id", "id"}, true,
@@ -591,7 +600,7 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
         // 【需探查】 附加元数据二进制列
         {"packed_info_data",
          {"packed_info_data", "extra_buf", "bytes_extra", "BytesExtra", "ext_info"},
-         false, FieldTransform::None, "【需探查】附加二进制扩展列名"},
+         false, FieldTransform::None, "【需探查】packed_info_data 本地图片哈希及二进制结构"},
     };
     p.tables.push_back(std::move(msg_tbl));
 
@@ -723,9 +732,17 @@ std::string anonymize_table_pattern(
   return out;
 }
 
+const char* ProbeReport::sync_status() const noexcept {
+  if (integrity_failed) return "failed";
+  if (has_sync_errors()) return "degraded";
+  return index_gaps ? kIndexGapsStatus : "ok";
+}
+
 JsonValue ProbeReport::to_json() const {
   JsonValue root = JsonValue::make_object();
   root.set("account", JsonValue::make_string(redacted_account_id));
+  root.set("status", JsonValue::make_string(sync_status()));
+  root.set("degraded", JsonValue::make_bool(any_degraded()));
   root.set("profile", JsonValue::make_string(profile_name));
   root.set("schema_fingerprint", JsonValue::make_string(schema_fingerprint));
   root.set("profile_match", JsonValue::make_string(profile_match));
@@ -743,6 +760,7 @@ JsonValue ProbeReport::to_json() const {
   for (const auto& db : databases) {
     JsonValue d = JsonValue::make_object();
     d.set("relative_path", JsonValue::make_string(db.relative_path));
+    d.set("integrity_check", JsonValue::make_string(db.integrity_status));
     d.set("kind", JsonValue::make_string(source_db_kind_name(db.kind)));
     d.set("readable", JsonValue::make_bool(db.readable));
     d.set("degraded", JsonValue::make_bool(db.degraded));
@@ -836,12 +854,30 @@ ProbeReport SchemaAdapter::probe_account(
   std::set<std::string> fingerprint_components;
 
   for (const auto& mir : mirrors) {
-    if (mir.kind == SourceDbKind::MessageFts) {
-      continue;
-    }
     DbProbeReport db_rep;
     db_rep.relative_path = mir.relative_path;
     db_rep.kind = mir.kind;
+    db_rep.integrity_status = mir.integrity_status;
+    if (mir.integrity_status == kIndexGapsStatus) {
+      db_rep.degraded = true;
+      report.index_gaps = true;
+      report.warnings.push_back(mir.relative_path +
+          ": MMFtsTokenizer unavailable, physical tables checked, virtual index unchecked");
+    } else if (mir.integrity_status == "failed") {
+      report.integrity_failed = true;
+    }
+    // Source search indexes participate in verification only. Never use them
+    // for routing, schema fingerprints, message ingestion or search.
+    if (mir.kind == SourceDbKind::MessageFts) {
+      db_rep.readable = mir.available;
+      db_rep.error_detail = mir.error_detail;
+      if (!mir.available) {
+        db_rep.degraded = true;
+        report.profile_match = "degraded";
+      }
+      report.databases.push_back(std::move(db_rep));
+      continue;
+    }
 
     if (!mir.available) {
       db_rep.readable = false;
@@ -1135,7 +1171,7 @@ ProbeReport SchemaAdapter::probe_account(
   }
   report.schema_fingerprint = fp_hasher.finish_hex(16);
 
-  if (report.contact_degraded || report.session_degraded || report.message_degraded) {
+  if (report.has_sync_errors()) {
     report.profile_match = "degraded";
   } else if (profile_.known_fingerprints.count(report.schema_fingerprint) > 0) {
     report.profile_match = "verified";

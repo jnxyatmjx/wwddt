@@ -37,6 +37,21 @@ const std::string secret = "SYNTHETIC_SECRET_72833";
 const std::string account = "test_private_account";
 const std::string orphan_hash = "0123456789abcdef0123456789abcdef";
 
+// Synthetic mirror only. Install the declaration without registering a tokenizer.
+constexpr auto private_fts_sql = R"SQL(
+  CREATE TABLE "ordinary ""table"(body TEXT);
+  CREATE TABLE ft_data(id INTEGER PRIMARY KEY, block BLOB);
+  CREATE TABLE ft_idx(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
+  CREATE TABLE ft_content(id INTEGER PRIMARY KEY, c0);
+  CREATE TABLE ft_docsize(id INTEGER PRIMARY KEY, sz BLOB);
+  CREATE TABLE ft_config(k PRIMARY KEY, v) WITHOUT ROWID;
+  PRAGMA writable_schema=ON;
+  INSERT INTO sqlite_master(type,name,tbl_name,rootpage,sql)
+  VALUES('table','ft','ft',0,
+         'CREATE VIRTUAL TABLE "ft" USING FTS5(body, tokenize = ''MMFtsTokenizer'')');
+  PRAGMA writable_schema=OFF;
+)SQL";
+
 struct Fixture {
   TempDir temp{"wxdt_p2_"};
   fs::path base = temp.path();

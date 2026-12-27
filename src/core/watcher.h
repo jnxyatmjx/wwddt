@@ -14,6 +14,7 @@ struct WatchOptions {
 
 struct WatchHealth {
   std::string last_sync, last_error;
+  std::string status = "pending";
   std::int64_t syncs = 0, full_syncs = 0;
   int failures = 0;
   bool degraded = false;

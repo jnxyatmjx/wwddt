@@ -158,27 +158,8 @@ Result<void> sync_messages(Store& store, const SchemaAdapter& adapter,
       for (const auto& pm : pending_media) {
         const auto& m = messages[pm.msg_idx];
         touched_media_msgs.insert(m.msg_uid);
-        auto resolved = media_resolver.resolve_for_message(id, m.msg_uid, m.conv_id, pm.ref);
-        const bool has_thumb_now = std::any_of(
-            resolved.begin(), resolved.end(),
-            [](const MediaRecord& r) { return r.variant == "thumbnail"; });
-        if (!has_thumb_now) {
-          for (const auto& prev_r : pm.prev_records) {
-            if (prev_r.variant == "thumbnail") {
-              MediaRecord gone = prev_r;
-              gone.conv_id = m.conv_id;
-              gone.local_path.clear();
-              gone.state = "missing";
-              gone.size = 0;
-              gone.mime.clear();
-              gone.width.reset();
-              gone.height.reset();
-              gone.content_hash.clear();
-              gone.mtime_ns = 0;
-              resolved.push_back(std::move(gone));
-            }
-          }
-        }
+        auto resolved = media_resolver.resolve_for_message(id, m.msg_uid, m.conv_id, pm.ref,
+                                                           pm.prev_records);
         auto mwritten = store.upsert_media(resolved, pm.is_new_message);
         if (!mwritten) return mwritten.error();
         result.media.inserted += mwritten.value().inserted;
@@ -286,7 +267,7 @@ Result<void> import_account(Store& store, const SchemaAdapter& adapter, const Ac
   }
 
   if (auto r = store.consolidate_conversations(id, adapter.profile(), std::move(sessions)); !r) return r;
-  if (result.probe.any_degraded()) record.status = "degraded";
+  record.status = result.probe.sync_status();
   return store.upsert_account(record);
 }
 
@@ -360,7 +341,7 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
 
   SchemaAdapter adapter;
   SyncReport report;
-  bool key_error = false, io_error = false;
+  bool key_error = false, io_error = false, integrity_failed = false;
   std::size_t readable = 0;
   for (const auto& account : accounts.value()) {
     std::map<std::string, MirrorCheckpoint> checkpoints;
@@ -375,20 +356,22 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
       const auto rel = utf8_to_path(source.relative_path);
       auto path = account_dir / rel;
       path.replace_extension(".plain.db");
-      MirrorDbInput input{source.kind, source.relative_path, path, false, {}};
+      MirrorDbInput input{source.kind, source.relative_path, path, false, {}, "skipped"};
       MirrorCheckpoint cp;
       if (options.incremental_mirrors && !options.full && !options.probe_only) {
         auto prev = store.load_db_checkpoint(account.account_id, source.relative_path);
         if (!prev) return prev.error();
         // Only patch a complete, private base. A lost or truncated mirror needs
         // all its pages even when the encrypted source fingerprint is unchanged.
-        if (prev.value() && verify_private_permissions(path, false) &&
+        if (prev.value() && !prev.value()->integrity_status.empty() &&
+            verify_private_permissions(path, false) &&
             fs::file_size(path, ec) == std::uintmax_t(prev.value()->output_pages) * CipherParams::kPageSize &&
             !ec) {
           cp = std::move(*prev.value());
           auto fp = SnapshotReader::read_fingerprint(source.path);
           if (fp && fp.value() == cp.fingerprint) {
             // Unchanged shards still participate in routing and metadata lookup.
+            input.integrity_status = cp.integrity_status;
             input.available = true;
             ++readable;
             inputs.push_back(std::move(input));
@@ -402,6 +385,16 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
         if (stats.error().exit_code() == ExitCode::KeyError) key_error = true;
         else io_error = true;
       } else {
+        auto verified = MirrorWriter::verify_mirror(path);
+        if (!verified || !verified.value().ok) {
+          input.integrity_status = "failed";
+          input.error_detail = "IntegrityCheckFailed";
+          integrity_failed = true;
+          inputs.push_back(std::move(input));
+          continue;
+        }
+        cp.integrity_status = verified.value().status();
+        input.integrity_status = cp.integrity_status;
         input.available = true;
         ++readable;
         if (stats.value().wal_truncated) truncated.push_back(source.relative_path);
@@ -440,7 +433,9 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
     if (result.probe.any_degraded()) report.exit_code = ExitCode::Degraded;
     report.accounts.push_back(std::move(result));
   }
-  if (!readable && (key_error || io_error)) {
+  if (integrity_failed) {
+    report.exit_code = ExitCode::SourceUnreadable;
+  } else if (!readable && (key_error || io_error)) {
     report.exit_code = key_error ? ExitCode::KeyError : ExitCode::SourceUnreadable;
   }
   return report;

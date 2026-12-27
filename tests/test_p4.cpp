@@ -296,6 +296,7 @@ std::string read_token(const fs::path& file) {
 
 void test_source_to_sse() {
   Fixture f;
+  f.publish("message/message_fts.db", private_fts_sql, 7);
   f.import_key();
   WatchOptions watch;
   watch.sync = {f.root,f.out,f.keys};
@@ -306,7 +307,8 @@ void test_source_to_sse() {
   HttpOptions opts;
   opts.token_file = f.base/"token";
   HttpServer server(watcher,opts);
-  Client client(checked(server.start()));
+  const auto port = checked(server.start());
+  Client client(port);
   auto key = read_token(opts.token_file);
   client.subscribe(key);
   for (int i=0; i<3; ++i) {
@@ -321,6 +323,12 @@ void test_source_to_sse() {
     std::cout << "source to loopback SSE " << elapsed.count() << " ms (defaults)\n";
     client.event("conversation.updated");
   }
+  eventually([&]{ return watcher.health().at(account).syncs >= 4; });
+  auto status = Client(port).get("/api/v1/status", key);
+  const auto& health = status.get("watch")->as_array().at(0);
+  WXDT_CHECK(health.get("status")->as_string() == "complete_with_index_gaps");
+  WXDT_CHECK(health.get("degraded")->as_bool() && health.get("failures")->as_int() == 0);
+  WXDT_CHECK(health.get("full_syncs")->as_int() == 1);
 }
 
 void test_rest() {

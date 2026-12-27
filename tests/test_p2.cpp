@@ -3,6 +3,74 @@
 namespace wxdt::test {
 namespace {
 
+void test_private_fts_integrity() {
+  Fixture f;
+  const auto file = f.base / "private.plain.db";
+  const auto bytes = sqlite_fixture(file, private_fts_sql);
+  auto good = checked(MirrorWriter::verify_mirror(file));
+  WXDT_CHECK(good.ok && good.checked && !good.skipped && good.index_gaps);
+  WXDT_CHECK_EQ(good.detail, std::string("complete_with_index_gaps"));
+
+  std::vector<std::size_t> roots;
+  {
+    auto db = checked(SqliteDb::open_readonly(file));
+    auto q = checked(db.prepare("SELECT rootpage FROM sqlite_master WHERE type='table' AND rootpage>0"));
+    while (checked(q.step())) roots.push_back(static_cast<std::size_t>(q.column_int64(0)));
+  }
+  WXDT_CHECK(roots.size() == 6);
+  for (auto page : roots) {
+    auto damaged = bytes;
+    damaged.at((page - 1) * CipherParams::kPageSize) = 0xff;
+    write_raw_file(file, damaged);
+    const auto bad = checked(MirrorWriter::verify_mirror(file, true));
+    WXDT_CHECK(bad.checked && !bad.ok && !bad.index_gaps);
+  }
+
+  const std::string source = "message/message_fts.db";
+  f.publish(source, private_fts_sql, 7);
+  f.import_key();
+  for (const auto& args : std::vector<std::vector<std::string>>{
+         {"doctor","--probe","--json"}, {"sync","--mirror-only","--json"}, {"sync","--json"}}) {
+    auto output = f.cli(args, 5);
+    WXDT_CHECK(output.find("complete_with_index_gaps") != std::string::npos);
+    WXDT_CHECK(output.find(secret) == std::string::npos);
+  }
+  auto damaged = checked(read_shared_file_all(file));
+  const auto salt = make_test_salt(7);
+  const auto key = checked(derive_key_from_raw(make_test_raw_key(42), salt));
+  write_raw_file(f.storage / source, encrypt_plain_db(damaged, key, salt));
+  auto failed = f.cli({"sync","--mirror-only","--json"}, 4);
+  WXDT_CHECK(failed.find("failed") != std::string::npos);
+  WXDT_CHECK(failed.find("complete_with_index_gaps") == std::string::npos);
+  auto probe = f.cli({"doctor","--probe"}, 4);
+  WXDT_CHECK(probe.find("IntegrityCheckFailed") != std::string::npos);
+}
+
+void test_message_profile() {
+  const auto& profile = SchemaProfile::wechat4_default();
+  auto spec = profile.find_table_spec("message");
+  WXDT_CHECK(spec);
+  for (auto name : {"local_id", "server_id", "create_time", "local_type", "message_content",
+                    "compress_content", "real_sender_id", "packed_info_data"}) {
+    bool matched = false;
+    for (const auto& field : spec->fields) {
+      if (field.logical_name == name && !field.candidate_columns.empty() &&
+          field.candidate_columns.front() == name) matched = true;
+    }
+    WXDT_CHECK(matched);
+  }
+  SourceDb db;
+  db.kind = SourceDbKind::Message;
+  for (auto prefix : {"message/message_", "message/biz_message_"}) {
+    db.relative_path = std::string(prefix) + "12.db";
+    WXDT_CHECK(profile.accepts(db));
+    for (auto suffix : {".db", "-1.db", "1extra.db", "fts.db", "0.db.bak"}) {
+      db.relative_path = std::string(prefix) + suffix;
+      WXDT_CHECK(!profile.accepts(db));
+    }
+  }
+}
+
 void test_pipeline() {
   Fixture f;
   f.import_key();
@@ -250,6 +318,8 @@ void test_xml_and_types() {
 }  // namespace
 
 void register_p2_tests() {
+  register_test("sqlite_integrity", "private_fts_physical_tables", test_private_fts_integrity);
+  register_test("p2_domain", "message_profile", test_message_profile);
   register_test("p2_domain", "xml_types_and_provider_failure", test_xml_and_types);
   register_test("p2_sync", "encrypted_shards_and_wal", test_pipeline);
   register_test("p2_sync", "checkpoints_edits_and_recalls", test_incremental);

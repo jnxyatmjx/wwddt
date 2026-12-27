@@ -435,6 +435,72 @@ void test_voice_and_mp4() {
 
 // --- Suite 3: p5_state (Path traversal, symlink escape, state machine & media.updated events) ---
 
+void test_packed_image_variants() {
+  Fixture f;
+  const auto root = f.root / account;
+  const std::string hash = "abcdef0123456789abcdef0123456789";
+  const std::string cdn = "99999999999999999999999999999999";
+  const std::string dir = "msg/attach/" + checked(compute_md5_hex(room)) + "/2023-11/Img/";
+  const std::string base = dir + hash;
+  const auto image = make_synthetic_jpeg();
+  write_raw_file(root / (base + ".dat"), image);
+  write_raw_file(root / (base + "_t.dat"), image);
+  write_raw_file(root / (base + "_h.dat"), image);
+  write_raw_file(root / ("msg/attach/" + hash + ".dat"), image);
+  write_raw_file(root / (dir + cdn + ".dat"), image);
+  write_raw_file(root / "FileStorage/Image/nested/legacy.dat", image);
+
+  const std::string shard = "message/biz_message_12.db";
+  f.publish(shard, f.schema + f.insert +
+      "(1,401,3,1700000000,0,NULL,NULL,0,'<img md5=\"" + cdn + "\"/>',NULL),"
+      "(2,402,3,1700000000,0,NULL,NULL,0,'<img md5=\"" + cdn + "\"/>',NULL),"
+      "(3,403,3,1700000000,0,NULL,NULL,0,'<img filename=\"legacy.dat\"/>',NULL);"
+      "ALTER TABLE " + f.table + " ADD COLUMN extra_buf BLOB;"
+      "ALTER TABLE " + f.table + " ADD COLUMN packed_info_data BLOB;"
+      "UPDATE " + f.table + " SET extra_buf=CAST('" + cdn + "' AS BLOB),"
+      "packed_info_data=CAST(X'0A20'||'00000000000000000000000000000000'||X'00FF20'||"
+      "'ABCDEF0123456789ABCDEF0123456789'||X'00' AS BLOB) WHERE server_id=401;"
+      "UPDATE " + f.table + " SET packed_info_data=CAST('" + cdn + "0' AS BLOB) WHERE server_id=402;", 5);
+  f.import_key();
+  f.sync(true);
+  WXDT_CHECK(f.message(401).source_shard == shard && f.message(401).shard_order == 12);
+  auto media = [&](int id) {
+    auto store = checked(Store::open_readonly(f.store_path));
+    return checked(store.list_message_media(account, compute_msg_uid_by_server_id(account, room, id)));
+  };
+  auto rows = media(401);
+  WXDT_CHECK(rows.size() == 3);
+  for (const auto& row : rows) {
+    WXDT_CHECK(row.state == "available");
+    WXDT_CHECK(row.local_path == base + (row.variant == "original" ? ".dat" :
+                                        row.variant == "thumbnail" ? "_t.dat" : "_h.dat"));
+  }
+  WXDT_CHECK(media(402).front().state == "missing");
+  WXDT_CHECK(media(403).front().local_path == "FileStorage/Image/nested/legacy.dat");
+  const auto hd = compute_media_id(account, f.message(401).msg_uid, "image", "hd");
+  auto cli = run_wxdt_cli({"media","list","--variant","hd","--store-dir",path_to_utf8(f.out),
+                           "--json"}, f.base / "capture");
+  WXDT_CHECK(cli.exit_code == 0 && cli.output.find(hd) != std::string::npos);
+
+  WXDT_CHECK(fs::remove(root / (base + "_h.dat")));
+  f.sync();
+  auto hd_state = [&] {
+    for (const auto& row : media(401)) if (row.media_id == hd) return row.state;
+    return std::string{};
+  };
+  WXDT_CHECK(hd_state() == "missing");
+  write_raw_file(root / (base + "_h.dat"), image);
+  f.sync();
+  WXDT_CHECK(hd_state() == "available");
+
+  // HD alone retains its own ID. Neither the colliding basename in the
+  // fallback directory nor the HD file can masquerade as the original.
+  WXDT_CHECK(fs::remove(root / (base + ".dat")));
+  WXDT_CHECK(fs::remove(root / (base + "_t.dat")));
+  f.sync(true);
+  WXDT_CHECK(media(401).front().state == "missing" && hd_state() == "available");
+}
+
 void test_state_machine_and_path_security() {
   Fixture f;
   f.import_key();
@@ -489,6 +555,10 @@ void test_state_machine_and_path_security() {
       "(11,202,3,202,0,NULL,NULL,0,'<msg><img md5=\"aabbccddeeff00112233445566778899\"/></msg>',NULL),"
       "(12,203,3,203,0,NULL,NULL,0,'<msg><img path=\"../outside_secret.png\"/></msg>',NULL),"
       "(13,204,3,204,0,NULL,NULL,0,'<msg><img path=\"msg/attach/escape_link.png\"/></msg>',NULL);";
+  // The XML digest alone must never locate a local file.
+  f.initial += "ALTER TABLE " + f.table + " ADD COLUMN packed_info_data BLOB;"
+               "UPDATE " + f.table + " SET packed_info_data=CAST('aabbccddeeff00112233445566778899'"
+               " AS BLOB) WHERE server_id=202;";
   f.publish(f.shard0, f.initial, 3);
 
   // Sync 1: no valid media files on disk yet -> all 4 are `missing`
@@ -1057,6 +1127,7 @@ void test_rest_media_and_cli_export() {
 void register_p5_tests() {
   register_test("p5_dat", "xor_roundtrip_corrupt_aes_unknown", test_dat_decoders);
   register_test("p5_formats", "voice_silk_amr_ffmpeg_fallback_and_mp4_boxes", test_voice_and_mp4);
+  register_test("p5_state", "packed_image_variants_and_biz_shard", test_packed_image_variants);
   register_test("p5_state", "path_traversal_symlink_escape_and_state_machine_events",
                 test_state_machine_and_path_security);
   register_test("p5_media", "rest_range_etag_head_cli_and_export_embed",
