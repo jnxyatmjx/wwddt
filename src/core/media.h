@@ -63,8 +63,7 @@ struct MediaProfile {
   std::vector<std::string> thumbnail_suffixes;
   std::vector<std::string> thumbnail_prefixes;
 
-  // 【需探查】 Suspected WeChat 4.x V4 AES-encrypted .dat magic headers (e.g. 07 08 "V1" 08 07,
-  // 07 08 "V2" 08 07). Marked key_missing without guessing keys or attempting decryption.
+  // WeChat 4.x encrypted containers. V1 has a fixed-key prefix.
   std::vector<std::vector<std::uint8_t>> v4_aes_dat_magics;
 
   // 【需探查】 Voice container magic headers:
@@ -170,7 +169,7 @@ Result<ResolvedMediaFile> resolve_account_media_path(
     const std::filesystem::path& account_root,
     std::string_view raw_rel_path);
 
-// --- Handwritten Minimal Format Probes & Decoders (Zero Third-Party Dependencies) ---
+// --- Media Format Probes & Decoders ---
 
 struct DatImageProbe {
   // "available", "key_missing", "unsupported", or "decode_failed"
@@ -189,9 +188,9 @@ struct DatDecodeResult {
 };
 
 // Inspects head (and tail when total_size > head.size()) of an image or .dat file.
-// Recognizes plaintext and single-byte XOR variants of JPEG, PNG, GIF, WebP, and BMP,
-// checks basic structural integrity (SOI/EOI, IHDR/IEND, GIF ';', WebP RIFF/VP8, BMP header),
-// and flags V4 AES .dat headers as key_missing without guessing keys.
+// Recognizes plaintext, single-byte XOR and V1 without an XOR suffix.
+// V1 needs the encrypted prefix and up to 32 additional bytes in head.
+// Other encrypted containers remain key_missing.
 DatImageProbe inspect_dat_image(
     Span<const std::uint8_t> head,
     Span<const std::uint8_t> tail,

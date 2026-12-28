@@ -225,8 +225,12 @@ p,pre{white-space:pre-wrap;margin:.4em 0}
       }
 
       if (embed_target != nullptr) {
+        // A V1 container can shrink by its 15-byte header and up to 16 bytes
+        // of padding. Enforce the exact decoded limit after materialization.
+        constexpr std::uint64_t max_overhead = 15 + 16;
         if (embed_target->size > 0 &&
-            static_cast<std::size_t>(embed_target->size) > opt.max_embed_bytes) {
+            static_cast<std::uint64_t>(embed_target->size) > max_overhead &&
+            static_cast<std::uint64_t>(embed_target->size) - max_overhead > opt.max_embed_bytes) {
           const std::string note = "embed_skipped:size_limit(" +
                                    std::to_string(embed_target->size) + ">" +
                                    std::to_string(opt.max_embed_bytes) + ")";

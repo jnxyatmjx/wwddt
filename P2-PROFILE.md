@@ -16,6 +16,12 @@
 
 `message_0.db`、`biz_message_0.db`、`message_resource.db`、`message_fts.db` 的物理大小依次为 10、30、30、50 MiB，分别从第 19、22、25、73 页首次报 HMAC 错误。尾部预分配仍待逐库验证。运行 `wxdt sync --mirror-only --root PATH --json`，比较 `main_pages`（物理页数）、`effective_pages`（主库有效页数）和 `pages`（回放 WAL 后的镜像页数）。只有首页验证通过、页大小为 4096、变更计数器与 version-valid-for 一致、声明页数在有效范围内且剩余整段全零时，才会扣除预留尾部。另需核对 `hmac_failures` 和 `integrity_check`。
 
+### 图片媒体实测
+
+2026-12-28 Windows 真机样本中，已定位的图片 `.dat` 全部带 V2 文件头，媒体状态均为 `key_missing`。索引中的文件大小与磁盘实测一致。核对时将这类记录与路径未命中的 `missing` 分开统计。该样本未验证 V1，也未验证 V2 解码成功。
+
+V2 需要账号对应的图片密钥。当前版本未实现从 `kvcomm` 离线推导或从图片尾部恢复未知密钥。V1 固定密钥解码仅用合成样本核对，支持无 XOR 尾段的文件。升级后以普通 `sync` 复查旧状态，核对 `available`、`thumbnail_only` 和 `key_missing` 的变化以及重复同步是否产生多余的 `media.updated`。报告只记录状态和计数。
+
 ## 表与字段
 
 候选名称按 ASCII 大小写不敏感匹配。列有多个匹配时取下列候选中的第一个。可选表不存在时允许跳过，表存在但缺必需列时报告降级。消息表的必需性按所有分片合计判断。

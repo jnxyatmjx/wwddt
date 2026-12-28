@@ -17,7 +17,7 @@
 - **P2** adds schema probing, contact and group normalization, cross-shard message timelines, revisions, recalls and per-table checkpoints.
 - **P3** adds offline full-text search and streaming exports in four formats.
 - **P4** adds incremental watch, a durable event log and a local HTTP/1.1 API with SSE.
-- **P5** adds offline media indexing, a 6-state media state machine (`media.updated` events), handwritten `.dat` XOR image decoding, SILK/AMR header detection with optional system `ffmpeg` voice transcoding, minimal MP4 metadata parsing (`mvhd`/`tkhd`), `GET/HEAD /api/v1/media/{id}`, `wxdt media list/extract`, and real media state / optional HTML `--embed-media` exports.
+- **P5** adds offline media indexing, a 6-state media state machine (`media.updated` events), single-byte XOR and fixed-key V1 image decoding, SILK/AMR header detection with optional system `ffmpeg` voice transcoding, minimal MP4 metadata parsing (`mvhd`/`tkhd`), `GET/HEAD /api/v1/media/{id}`, `wxdt media list/extract`, and real media state / optional HTML `--embed-media` exports.
 - **P1 commands**
   - `wxdt doctor [--root PATH] [--keystore DIR] [--json]`
   - `wxdt key import (--from-file PATH | --stdin) [--root PATH] [--keystore DIR] [--json]`
@@ -92,6 +92,8 @@ Check `accounts[].databases[].integrity_check` in `doctor --probe` or `databases
 
 Run `sync --full` once after upgrading to rebuild older media references from the source rows. Subsequent syncs check indexed paths even when the message text is unchanged. If only a media file changes, `watch` and `serve` pick it up on the next database-triggered sync or periodic reconciliation. Run `sync` to refresh immediately.
 
+An ordinary `sync` rechecks older `key_missing` image records once, even if file sizes and timestamps are unchanged. A successfully decoded image becomes `available`. If only the thumbnail is present and decodes successfully, the original row becomes `thumbnail_only`. Each changed row emits a `media.updated` event. Repeating the sync with unchanged files emits no duplicate events.
+
 For images, wxdt first tries `msg/attach/<md5(username)>/<YYYY-MM>/Img/<hash>.dat`, using the UTF-8 conversation username and the message month in local time. The siblings `<hash>_t.dat` and `<hash>_h.dat` have separate `thumbnail` and `hd` IDs. The provisional parser looks for up to 16 distinct runs of exactly 32 ASCII hex digits in the binary `packed_info_data` and matches them against local filenames. The XML `md5` is a CDN content digest and is ignored for local lookup. The binary structure and month boundaries still need local verification.
 
 If no candidate matches, wxdt tries local paths, filenames and bounded directory lookup. The directory and filename rules in `MediaProfile::wechat4_default()` are provisional. They cover candidates such as `msg/attach`, `msg/video`, `msg/file`, `msg/voice`, `msg/emoji`, `business` and `FileStorage/*`. Fallback filename lookup scans up to four levels and 16,384 entries per account. A `missing` result can also mean the layout is unknown or the scan limit was reached.
@@ -115,13 +117,15 @@ Each indexed item in `store.db` (`media` table, with `kind` in `image|voice|vide
 | `available` | Local file exists and header/structure validation (or transcoding support) succeeded |
 | `thumbnail_only` | Only a usable `thumbnail` exists locally |
 | `missing` | No local file exists under the account directory (never fetched over the network) |
-| `key_missing` | Suspected WeChat 4.x V4 AES-encrypted `.dat` header (`\x07\x08V1\x08\x07` / `V2` etc.); no key guessing is attempted |
+| `key_missing` | The encrypted file was located but a required key is unavailable. This includes V2 and V1 with an XOR suffix. |
 | `unsupported` | Unrecognized container format, or SILK/AMR voice when system `ffmpeg` is unavailable |
-| `decode_failed` | Recognized image/XOR header whose structural check failed (corrupted XOR or truncated file) |
+| `decode_failed` | An image failed structural checks, or the V1 container exceeded a size limit |
 
 ### Formats and optional `ffmpeg`
 
-- **Images (`.dat` & plaintext)**: Automatically detects plaintext and single-byte XOR `.dat` files for JPEG, PNG, GIF, WebP and BMP, extracts dimensions, and validates basic structure (JPEG SOI/markers/EOI, PNG `IHDR`/`IEND`, GIF trailer, WebP `RIFF`/`VP8*`, BMP header). Thumbnails are indexed from existing local thumbnail files only (no image rescaling/re-encoding library is linked).
+- **Images**. wxdt recognizes JPEG, PNG, GIF, WebP and BMP in plaintext, legacy single-byte XOR files and V1 `.dat` files without an XOR suffix. It checks the signature and basic structure and reads dimensions where available. Thumbnails come from existing files on disk.
+- **V1**. OpenSSL EVP decrypts the fixed-key AES-128-ECB prefix. The decoder checks PKCS#7 padding and accepts aligned prefixes with or without an extra padding block. The declared prefix is limited to 1 MiB and the source file to 64 MiB. Sync may extend the header read to cover the encrypted prefix plus up to 47 bytes for the header, padding and following data. The index records the source size. CLI extraction, HTTP responses and HTML embedding use the same decoder and the decoded byte count, including for HTTP ranges and the HTML size limit.
+- **V2 and unknown keys**. wxdt does not scan `kvcomm` or recover missing tail keys. For `key_missing` images, extraction exits with code 3, the HTTP endpoint returns 409 and HTML shows a placeholder.
 - **Voice (`SILK` / `AMR`) & optional `ffmpeg`**: Detects `#!SILK_V3` (including WeChat `\x02#!SILK_V3`) and `#!AMR` / `#!AMR-WB` headers; duration prefers message XML fields (`voicelength`). System `ffmpeg` is **optional** (reported by `wxdt doctor --json` as `environment.ffmpeg`, overrideable via `WXDT_FFMPEG_PATH` or disabled via `WXDT_DISABLE_FFMPEG=1`):
   - When `ffmpeg` is available, `wxdt` can invoke it as a non-shell subprocess (with timeout and `0700`/`0600` private temporary staging) for OGG/Opus preview (`?transcode=ogg` or `--format ogg`) or WAV export (`--format wav`).
   - Sync marks SILK/AMR as `unsupported` when `ffmpeg` is absent. If the executable is present, codec support is checked at conversion time. A failed conversion returns `unsupported` without changing the indexed state. Raw files remain extractable via `wxdt media extract <MEDIA_ID> --out raw.silk` (mode `0600`).

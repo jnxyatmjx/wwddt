@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -493,6 +494,10 @@ JsonValue MediaRecord::to_json(bool include_conv) const {
 JsonValue ExtractedMediaRef::to_json() const {
   JsonValue o = JsonValue::make_object();
   o.set("kind", JsonValue::make_string(kind));
+  // Invalidate old key_missing probes once, including video thumbnails.
+  if (kind == "image" || kind == "sticker" || kind == "video") {
+    o.set("image_probe_version", JsonValue::make_int(1));
+  }
   auto to_arr = [](const std::vector<std::string>& v) {
     JsonValue a = JsonValue::make_array();
     for (const auto& s : v) a.push(JsonValue::make_string(s));
@@ -1449,6 +1454,87 @@ bool validate_decoded_image_structure(
   return false;
 }
 
+constexpr std::size_t kV1Header = 15;
+constexpr std::size_t kV1MaxPrefix = 1024 * 1024;
+constexpr std::size_t kV1MaxFile = 64 * 1024 * 1024;
+
+bool is_v1_dat(Span<const std::uint8_t> head) noexcept {
+  constexpr std::uint8_t magic[] = {7, 8, 'V', '1', 8, 7};
+  return head.size() >= sizeof(magic) && std::memcmp(head.data(), magic, sizeof(magic)) == 0;
+}
+
+// Include an optional full padding block and at least one plaintext block.
+// If the trailer would overlap the encrypted region this reads through EOF.
+std::size_t v1_probe_size(Span<const std::uint8_t> head, std::uint64_t size) {
+  if (head.size() < kV1Header || head.size() > size || size > kV1MaxFile ||
+      read_le32(head.data() + 10) != 0) return 0;
+  const auto prefix = read_le32(head.data() + 6);
+  if (prefix == 0 || prefix > kV1MaxPrefix || prefix > size - kV1Header) return 0;
+  return std::min<std::size_t>(static_cast<std::size_t>(size), kV1Header + prefix + 32);
+}
+
+DatDecodeResult decode_v1_dat(Span<const std::uint8_t> head,
+                              Span<const std::uint8_t> tail, std::uint64_t size) {
+  DatDecodeResult result;
+  auto& probe = result.probe;
+  probe.state = "decode_failed";
+  probe.detail = "Invalid or oversized V1 image";
+  if (head.size() < kV1Header || head.size() > size || size > kV1MaxFile) return result;
+  const std::size_t prefix = read_le32(head.data() + 6);
+  const std::size_t suffix = read_le32(head.data() + 10);
+  if (prefix == 0 || prefix > kV1MaxPrefix || suffix > size - kV1Header) return result;
+  const std::size_t aligned = (prefix + 15) / 16 * 16;
+  if (aligned > size - kV1Header - suffix) return result;
+  if (suffix != 0) {
+    probe.state = "key_missing";
+    probe.detail = "V1 image requires a tail key";
+    return result;
+  }
+  const auto required = v1_probe_size(head, size);
+  if (required == 0 || head.size() < required) return result;
+
+  // For block-aligned inputs the next block may instead be plaintext.
+  // Decrypt it for the padding check only, retaining the original on mismatch.
+  const auto payload = head.subspan(kV1Header);
+  const bool optional_block = prefix == aligned && payload.size() - aligned >= 16;
+  const std::size_t count = aligned + (optional_block ? 16 : 0);
+  static constexpr unsigned char fixed_key[] = "cfcd208495d565ef";
+  std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
+      EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+  std::vector<std::uint8_t> plain(payload.size() + 16);
+  int written = 0;
+  int final_len = 0;
+  if (!ctx || EVP_DecryptInit_ex(ctx.get(), EVP_aes_128_ecb(), nullptr, fixed_key, nullptr) != 1 ||
+      EVP_CIPHER_CTX_set_padding(ctx.get(), 0) != 1 ||
+      EVP_DecryptUpdate(ctx.get(), plain.data(), &written, payload.data(), static_cast<int>(count)) != 1 ||
+      written != static_cast<int>(count) ||
+      EVP_DecryptFinal_ex(ctx.get(), plain.data() + written, &final_len) != 1 || final_len != 0) {
+    return result;
+  }
+  std::size_t consumed = aligned;
+  if (count > prefix) {
+    const auto pad = static_cast<std::uint8_t>(count - prefix);
+    const bool padded = std::all_of(plain.data() + prefix, plain.data() + count,
+                                    [pad](std::uint8_t b) { return b == pad; });
+    if (padded) consumed = count;
+    else if (!optional_block) return result;
+  }
+  std::copy(payload.begin() + consumed, payload.end(), plain.data() + prefix);
+  plain.resize(prefix + (payload.size() - consumed));
+
+  ImageFormat fmt = ImageFormat::None;
+  std::uint8_t mask = 0;
+  if (!detect_xor_image_magic(plain, fmt, mask) || mask != 0) return result;
+  if (head.size() == size) tail = plain;
+  probe.detail.clear();
+  if (!validate_decoded_image_structure(fmt, plain, tail, size - kV1Header - consumed + prefix,
+                                        probe.width, probe.height, probe.detail)) return result;
+  probe.mime = image_format_mime(fmt);
+  probe.state = "available";
+  result.bytes = std::move(plain);
+  return result;
+}
+
 }  // namespace
 
 DatImageProbe inspect_dat_image(
@@ -1463,10 +1549,11 @@ DatImageProbe inspect_dat_image(
     return res;
   }
 
-  // 1) Check V4 AES-encrypted .dat magic before XOR derivation; never guess AES keys.
+  // Check encrypted containers before the legacy single-byte format.
+  if (is_v1_dat(head)) return decode_v1_dat(head, tail, total_size).probe;
   if (is_v4_aes_dat_header(head, profile)) {
     res.state = "key_missing";
-    res.detail = "WeChat V4 encrypted .dat header requires independent image key";
+    res.detail = "Encrypted .dat header requires an independent image key";
     return res;
   }
 
@@ -1512,6 +1599,7 @@ DatImageProbe inspect_dat_image(
 DatDecodeResult decode_dat_image(
     Span<const std::uint8_t> raw_bytes,
     const MediaProfile& profile) {
+  if (is_v1_dat(raw_bytes)) return decode_v1_dat(raw_bytes, raw_bytes, raw_bytes.size());
   DatDecodeResult out;
   out.probe = inspect_dat_image(raw_bytes, raw_bytes, raw_bytes.size(), profile);
   if (out.probe.state != "available") {
@@ -2460,6 +2548,7 @@ MediaRecord AccountMediaResolver::probe_resolved_file(
       prev_same_variant->mtime_ns != 0 &&
       prev_same_variant->mtime_ns == fst.mtime_ns &&
       !prev_same_variant->content_hash.empty() &&
+      (prev_same_variant->state != "key_missing" || prev_same_variant->ref_json == rec.ref_json) &&
       prev_same_variant->state != "missing" &&
       prev_same_variant->state != "thumbnail_only") {
     // Note: for voice, re-evaluate ffmpeg availability in case environment changed!
@@ -2508,7 +2597,21 @@ MediaRecord AccountMediaResolver::probe_resolved_file(
   }
 
   if (kind == "image" || kind == "sticker" || variant == "thumbnail") {
-    const DatImageProbe ip = inspect_dat_image(head, tail_span, head_stat.size, profile_);
+    const auto want = is_v1_dat(head) ? v1_probe_size(head, head_stat.size) : 0;
+    std::vector<std::uint8_t> extended;
+    if (want > head.size()) {
+      SharedFileStat current{};
+      auto data = read_shared_file_prefix(file.full_path, want, &current);
+      if (!data || data.value().size() != want || current.size != head_stat.size ||
+          current.mtime_ns != head_stat.mtime_ns) {
+        rec.state = "decode_failed";
+        rec.mtime_ns = 0;  // Retry a transient short read on the next sync.
+        return rec;
+      }
+      extended = std::move(data.value());
+    }
+    const auto ip = inspect_dat_image(extended.empty() ? head : extended, tail_span,
+                                      head_stat.size, profile_);
     rec.state = ip.state;
     rec.mime = ip.mime;
     rec.width = ip.width;
@@ -2778,7 +2881,7 @@ Result<MaterializedMedia> materialize_media_for_read(
     return MaterializedMedia{mime, tc.value().size(), cache_key, {}, std::move(tc.value())};
   }
 
-  // Image / sticker / thumbnail (.dat XOR or plaintext image): decode & validate, cache by content_hash.
+  // Image / sticker / thumbnail: decode and validate, cache by content_hash.
   if (record.kind == "image" || record.kind == "sticker" || record.variant == "thumbnail") {
     // Check private decoded media cache first if content_hash is valid hex!
     if (!cache_dir.empty() && is_safe_hex_token(record.content_hash) && !record.mime.empty()) {
@@ -2795,10 +2898,20 @@ Result<MaterializedMedia> materialize_media_for_read(
     }
 
     SharedFileStat raw_st{};
-    auto raw_bytes = read_shared_file_all(src_path, &raw_st);
+    // An indexed file can grow between sync and extraction. Never allocate
+    // based on its new size or the untrusted lengths in a container header.
+    const auto read_limit = record.size > 0
+                                ? static_cast<std::size_t>(record.size)
+                                : kV1MaxFile;
+    auto raw_bytes = read_shared_file_prefix(src_path, read_limit, &raw_st);
     if (!raw_bytes.ok()) {
       set_fail("missing");
       return raw_bytes.error();
+    }
+    if (raw_bytes.value().size() != raw_st.size ||
+        (record.size > 0 && raw_st.size != static_cast<std::uint64_t>(record.size))) {
+      set_fail("decode_failed");
+      return Error{ErrorLayer::Engine, ErrorCode::IntegrityCheckFailed, "Image size changed during read"};
     }
     auto dec = decode_dat_image(raw_bytes.value());
     if (dec.probe.state != "available") {
@@ -2818,10 +2931,9 @@ Result<MaterializedMedia> materialize_media_for_read(
             : compute_media_content_hash(raw_bytes.value().size(), raw_bytes.value(),
                                          raw_bytes.value());
 
-    // Plaintext image needs no duplication into media_cache unless XOR decoding occurred,
-    // EXCEPT Requirement 9 states: ".dat 图片按需解码后以真实 mime 返回（缓存解码结果到私有缓存目录，键为 content_hash）".
-    const bool is_dat_ext = ends_with(ascii_lower(record.local_path), ".dat") || dec.probe.needs_xor;
-    if (!is_dat_ext) {
+    // A renamed encrypted image must never be served from the original file.
+    if (!ends_with(ascii_lower(record.local_path), ".dat") && !dec.probe.needs_xor &&
+        !is_v1_dat(raw_bytes.value())) {
       return MaterializedMedia{
           dec.probe.mime, dec.bytes.size(), actual_hash, src_path, {}};
     }

@@ -13,6 +13,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <openssl/evp.h>
 #include <sstream>
 
 #include "core/exporter.h"
@@ -140,6 +142,28 @@ Bytes xor_encode(const Bytes& src, std::uint8_t key) {
     out[i] = static_cast<std::uint8_t>(src[i] ^ key);
   }
   return out;
+}
+
+constexpr char v1_fixture_key[] = "cfcd208495d565ef";
+
+Bytes make_v1(const Bytes& image, std::size_t prefix, bool padding = true) {
+  WXDT_CHECK(prefix <= image.size());
+  Bytes file(15 + prefix + 32, 0);
+  std::memcpy(file.data(), "\x07\x08V1\x08\x07", 6);
+  write_le32(file.data() + 6, static_cast<std::uint32_t>(prefix));
+  file[14] = 0x81;
+  std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
+      EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+  WXDT_CHECK(ctx && EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_ecb(), nullptr,
+      reinterpret_cast<const unsigned char*>(v1_fixture_key), nullptr) == 1);
+  WXDT_CHECK(EVP_CIPHER_CTX_set_padding(ctx.get(), padding ? 1 : 0) == 1);
+  int count = 0, extra = 0;
+  WXDT_CHECK(EVP_EncryptUpdate(ctx.get(), file.data() + 15, &count, image.data(),
+                               static_cast<int>(prefix)) == 1);
+  WXDT_CHECK(EVP_EncryptFinal_ex(ctx.get(), file.data() + 15 + count, &extra) == 1);
+  file.resize(15 + static_cast<std::size_t>(count + extra));
+  file.insert(file.end(), image.data() + prefix, image.data() + image.size());
+  return file;
 }
 
 void append_mp4_box(Bytes& dst, const char type[4], const Bytes& payload) {
@@ -300,8 +324,8 @@ void test_dat_decoders() {
   // 6) Empty buffer -> decode_failed
   WXDT_CHECK_EQ(decode_dat_image({}).probe.state, std::string("decode_failed"));
 
-  // 7) Suspected V4 AES encrypted .dat headers -> key_missing (never guesses key!)
-  for (const char* ver : {"1", "2", "4"}) {
+  // 7) Encrypted containers without a key stay locked.
+  for (const char* ver : {"2", "3", "4"}) {
     Bytes v4 = {0x07u, 0x08u, 'V', static_cast<std::uint8_t>(ver[0]), 0x08u, 0x07u};
     v4.resize(64, 0x9Eu);
     auto res = decode_dat_image(v4);
@@ -318,6 +342,54 @@ void test_dat_decoders() {
     WXDT_CHECK_EQ(res.probe.state, std::string("unsupported"));
     WXDT_CHECK(res.bytes.empty());
   }
+}
+
+void test_v1_images() {
+  for (const auto& image : {make_synthetic_jpeg(), make_synthetic_png(), make_synthetic_gif(),
+                            make_synthetic_webp(), make_synthetic_bmp(), make_synthetic_png(8, 9, 7)}) {
+    const auto expected = decode_dat_image(image).probe;
+    for (std::size_t prefix = 1; prefix <= image.size(); ++prefix) {
+      for (bool padding : {true, false}) {
+        if (!padding && prefix % 16 != 0) continue;
+        const auto file = make_v1(image, prefix, padding);
+        const auto decoded = decode_dat_image(file);
+        WXDT_CHECK(decoded.probe.state == "available" && decoded.bytes == image);
+        WXDT_CHECK(decoded.probe.mime == expected.mime && decoded.probe.width == expected.width &&
+                   decoded.probe.height == expected.height && decoded.probe.detail.empty());
+      }
+    }
+  }
+
+  auto image = make_synthetic_png();
+  auto valid = make_v1(image, 19);
+  auto failed = [](const Bytes& data) {
+    auto decoded = decode_dat_image(data);
+    WXDT_CHECK(decoded.probe.state == "decode_failed" && decoded.bytes.empty());
+    WXDT_CHECK(decoded.probe.detail.find(v1_fixture_key) == std::string::npos);
+  };
+  for (std::size_t n = 6; n < valid.size(); ++n) failed(Bytes(valid.data(), valid.data() + n));
+  for (auto value : {0u, 1024u * 1024u + 1u, 0xfffffff1u, 0xffffffffu}) {
+    auto bad = valid;
+    write_le32(bad.data() + 6, value);
+    failed(bad);
+  }
+  auto bad = valid;
+  write_le32(bad.data() + 10, 0xffffffffu);
+  failed(bad);
+  bad = valid;
+  write_le32(bad.data() + 6, 18);  // Expected padding length disagrees with the plaintext.
+  failed(bad);
+  image[0] = 0;
+  failed(make_v1(image, 16));
+  image = make_synthetic_png();
+  image[image.size() - 8] ^= 1;
+  failed(make_v1(image, 16, false));
+  WXDT_CHECK(inspect_dat_image(valid, {}, UINT64_MAX).state == "decode_failed");
+
+  write_le32(valid.data() + 10, 12);
+  for (auto i = valid.size() - 12; i < valid.size(); ++i) valid[i] ^= 0x5au;
+  const auto locked = decode_dat_image(valid);
+  WXDT_CHECK(locked.probe.state == "key_missing" && locked.bytes.empty());
 }
 
 // --- Suite 2: p5_formats (SILK/AMR recognition, no-ffmpeg fallback, MP4 boxes & malformed) ---
@@ -499,6 +571,63 @@ void test_packed_image_variants() {
   WXDT_CHECK(fs::remove(root / (base + "_t.dat")));
   f.sync(true);
   WXDT_CHECK(media(401).front().state == "missing" && hd_state() == "available");
+}
+
+void test_v1_legacy_refresh() {
+  Fixture f;
+  f.import_key();
+  const auto root = f.root / account;
+  const auto large = make_synthetic_png(128, 128, 128 * 1024);
+  const auto file = make_v1(large, 80 * 1024);
+  write_raw_file(root / "msg/attach/photo.png", file);
+  write_raw_file(root / "msg/attach/only_t.dat", make_v1(make_synthetic_jpeg(), 27));
+  f.publish(f.shard0, f.initial + f.insert +
+      "(10,411,3,411,0,NULL,NULL,0,'<img path=\"msg/attach/photo.png\"/>',NULL),"
+      "(11,412,3,412,0,NULL,NULL,0,'<img path=\"msg/attach/only.dat\"/>',NULL);", 3);
+  f.sync(true);
+  std::int64_t cursor = 0;
+  {
+    // Simulate the previous decoder's index, preserving file stats and hashes.
+    auto store = checked(Store::open_readwrite(f.store_path));
+    WXDT_CHECK(store.db().exec(R"SQL(
+      UPDATE media SET state='key_missing', mime='', width=NULL, height=NULL,
+        ref_json='{"kind":"image","orig_paths":["msg/attach/photo.png"]}'
+        WHERE local_path='msg/attach/photo.png';
+      UPDATE media SET state='key_missing', mime='', width=NULL, height=NULL,
+        ref_json='{"kind":"image","orig_paths":["msg/attach/only.dat"]}'
+        WHERE local_path='msg/attach/only_t.dat';
+      UPDATE media SET state='missing' WHERE state='thumbnail_only';
+    )SQL"));
+    cursor = checked(event_range(store.db())).last;
+  }
+  WXDT_CHECK(f.sync().media.updated == 3);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    const auto rows = checked(store.list_message_media(account, f.message(411).msg_uid));
+    WXDT_CHECK(rows.size() == 1 && rows[0].state == "available" && rows[0].width == 128);
+    WXDT_CHECK(rows[0].size == static_cast<std::int64_t>(file.size()));
+    const auto materialized = checked(materialize_media_for_read(rows[0], root));
+    WXDT_CHECK(materialized.memory_bytes == large && materialized.backing_file.empty());
+    const auto thumbs = checked(store.list_message_media(account, f.message(412).msg_uid));
+    WXDT_CHECK(thumbs.size() == 2 && thumbs[0].state == "thumbnail_only" &&
+               thumbs[1].state == "available");
+    const auto events = checked(read_events(store.db(), cursor));
+    WXDT_CHECK(events.size() == 3);
+    for (const auto& event : events) {
+      WXDT_CHECK(event.type == "media.updated" && event.data.find(v1_fixture_key) == std::string::npos);
+      auto json = checked(parse_json(event.data));
+      const auto* payload = json.get("payload");
+      WXDT_CHECK(payload && payload->get("prev_state") && payload->get("state"));
+      const auto prior = payload->get("prev_state")->as_string();
+      const auto next = payload->get("state")->as_string();
+      WXDT_CHECK((prior == "key_missing" && next == "available") ||
+                 (prior == "missing" && next == "thumbnail_only"));
+    }
+    cursor = events.back().cursor;
+  }
+  WXDT_CHECK(f.sync().media.updated == 0);
+  auto store = checked(Store::open_readonly(f.store_path));
+  WXDT_CHECK(checked(read_events(store.db(), cursor)).empty());
 }
 
 void test_state_machine_and_path_security() {
@@ -804,10 +933,14 @@ void test_rest_media_and_cli_export() {
 
   // Prepare synthetic media files across all categories & states:
   const Bytes orig_png = make_synthetic_png(96, 64, 32);
+  const Bytes v1_png = make_synthetic_png(93, 59, 93);
+  const Bytes v1_file = make_v1(v1_png, 32);
+  WXDT_CHECK(v1_png.size() == 150 && v1_file.size() == 181);
   const Bytes large_png = make_synthetic_png(128, 128, 96 * 1024);
   const Bytes thumb_jpg = make_synthetic_jpeg(40, 30);
-  const Bytes v4_aes_dat = {
-      0x07u, 0x08u, 'V', '2', 0x08u, 0x07u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu};
+  // A V2 header must stay locked even if its payload would pass the V1 decoder.
+  auto locked_v2 = v1_file;
+  locked_v2[3] = '2';
   const Bytes broken_dat = {
       static_cast<std::uint8_t>(0x89u ^ 0x22u), static_cast<std::uint8_t>(0x50u ^ 0x22u),
       static_cast<std::uint8_t>(0x4Eu ^ 0x22u), static_cast<std::uint8_t>(0x47u ^ 0x22u),
@@ -818,9 +951,10 @@ void test_rest_media_and_cli_export() {
   const Bytes mp4_video = make_synthetic_mp4(1000, 7500, 640, 360);
 
   write_raw_file(acct_root / "msg" / "attach" / "good_pic.dat", xor_encode(orig_png, 0x6Du));
+  write_raw_file(acct_root / "msg" / "attach" / "v1.dat", v1_file);
   write_raw_file(acct_root / "msg" / "attach" / "big_pic.dat", xor_encode(large_png, 0x3Au));
   write_raw_file(acct_root / "msg" / "attach" / "thumbonly_t.dat", xor_encode(thumb_jpg, 0x19u));
-  write_raw_file(acct_root / "msg" / "attach" / "locked_v4.dat", v4_aes_dat);
+  write_raw_file(acct_root / "msg" / "attach" / "locked_v2.dat", locked_v2);
   write_raw_file(acct_root / "msg" / "attach" / "broken.dat", broken_dat);
   write_raw_file(acct_root / "msg" / "voice" / "clip.silk", silk_voice);
   write_raw_file(acct_root / "msg" / "video" / "demo.mp4", mp4_video);
@@ -830,10 +964,11 @@ void test_rest_media_and_cli_export() {
       "(21,302,3,302,0,NULL,NULL,0,'<msg><img path=\"msg/attach/big_pic.dat\"/></msg>',NULL),"
       "(22,303,3,303,0,NULL,NULL,0,'<msg><img path=\"msg/attach/thumbonly.dat\"/></msg>',NULL),"
       "(23,304,3,304,0,NULL,NULL,0,'<msg><img path=\"msg/attach/does_not_exist.dat\"/></msg>',NULL),"
-      "(24,305,3,305,0,NULL,NULL,0,'<msg><img path=\"msg/attach/locked_v4.dat\"/></msg>',NULL),"
+      "(24,305,3,305,0,NULL,NULL,0,'<msg><img path=\"msg/attach/locked_v2.dat\"/></msg>',NULL),"
       "(25,306,3,306,0,NULL,NULL,0,'<msg><img path=\"msg/attach/broken.dat\"/></msg>',NULL),"
       "(26,307,34,307,0,NULL,NULL,0,'<msg><voicemsg voicelength=\"3800\" path=\"msg/voice/clip.silk\"/></msg>',NULL),"
-      "(27,308,43,308,0,NULL,NULL,0,'<msg><videomsg path=\"msg/video/demo.mp4\"/></msg>',NULL);";
+      "(27,308,43,308,0,NULL,NULL,0,'<msg><videomsg path=\"msg/video/demo.mp4\"/></msg>',NULL),"
+      "(28,309,3,309,0,NULL,NULL,0,'<msg><img path=\"msg/attach/v1.dat\"/></msg>',NULL);";
   f.publish(f.shard0, f.initial, 3);
   f.sync(true);
 
@@ -850,6 +985,13 @@ void test_rest_media_and_cli_export() {
   const std::string mid_broken = get_mid(306, "image");
   const std::string mid_voice = get_mid(307, "voice");
   const std::string mid_video = get_mid(308, "video");
+  const std::string mid_v1 = get_mid(309, "image");
+  auto clear_v1_cache = [&] {
+    auto store = checked(Store::open_readonly(f.store_path));
+    const auto row = checked(store.get_media_by_id(mid_v1));
+    WXDT_CHECK(row && row->size == static_cast<std::int64_t>(v1_file.size()));
+    WXDT_CHECK(fs::remove(f.out / "media_cache" / row->content_hash));
+  };
 
   // --- Part A: REST /api/v1/media/{id} ---
   WatchOptions wopts;
@@ -883,6 +1025,18 @@ void test_rest_media_and_cli_export() {
   const std::string etag = r200.headers.at("etag");
   const Bytes served_png(r200.body.begin(), r200.body.end());
   WXDT_CHECK(served_png == orig_png);
+  {
+    const auto url = "/api/v1/media/" + mid_v1;
+    const auto head = client.request("HEAD", url, token);
+    WXDT_CHECK(head.status == 200 && head.headers.at("content-type") == "image/png");
+    WXDT_CHECK(head.headers.at("content-length") == std::to_string(v1_png.size()));
+    const auto body = client.request("GET", url, token);
+    WXDT_CHECK(body.status == 200 && Bytes(body.body.begin(), body.body.end()) == v1_png);
+    const auto part = client.request("GET", url, token, {{"Range", "bytes=28-35"}});
+    WXDT_CHECK(part.status == 206 && Bytes(part.body.begin(), part.body.end()) ==
+               Bytes(v1_png.begin() + 28, v1_png.begin() + 36));
+    clear_v1_cache();  // Each consumer must work on a cold cache.
+  }
 
   // Verify decoded cache file exists in <cache>/media_cache/<content_hash> with 0600 permissions!
   {
@@ -1011,18 +1165,26 @@ void test_rest_media_and_cli_export() {
       args.insert(args.end(), {"--store-dir", path_to_utf8(f.out)});
       auto r = run_wxdt_cli(args, f.base / "cli_media.out");
       WXDT_CHECK_MSG(r.exit_code == expected_rc, r.output);
+      WXDT_CHECK(r.output.find(v1_fixture_key) == std::string::npos);
       return r.output;
     };
 
     const auto all_json = checked(parse_json(run_m({"media", "list", "--conv", room, "--json"})));
-    WXDT_CHECK(all_json.is_array() && all_json.as_array().size() == 9);
+    WXDT_CHECK(all_json.is_array() && all_json.as_array().size() == 10);
 
     const auto lock_json =
         checked(parse_json(run_m({"media", "list", "--state", "key_missing", "--json"})));
     WXDT_CHECK(lock_json.as_array().size() == 1 &&
                lock_json.as_array()[0].get("media_id")->as_string() == mid_locked);
+    WXDT_CHECK(lock_json.as_array()[0].get("size")->as_int() ==
+               static_cast<std::int64_t>(locked_v2.size()));
 
     run_m({"media", "list", "--state", "invalid_state"}, 2);
+
+    const auto out_v1 = f.base / "v1.png";
+    run_m({"media", "extract", mid_v1, "--out", path_to_utf8(out_v1), "--json"});
+    WXDT_CHECK(checked(read_shared_file_all(out_v1)) == v1_png);
+    clear_v1_cache();
 
     // Extract decoded XOR .dat -> 0600 PNG on disk
     const fs::path out_png = f.base / "extracted_good.png";
@@ -1075,6 +1237,7 @@ void test_rest_media_and_cli_export() {
     std::string line;
     std::map<std::string, J> by_id;
     while (std::getline(nd_lines, line)) {
+      WXDT_CHECK(line.find(v1_fixture_key) == std::string::npos);
       auto row = checked(parse_json(line));
       const auto* ma = row.get("media");
       WXDT_CHECK(ma && ma->is_array());
@@ -1103,6 +1266,16 @@ void test_rest_media_and_cli_export() {
     const std::string html(html_bytes.begin(), html_bytes.end());
     const std::string expected_data_uri = "data:image/png;base64," + base64_encode(orig_png);
     WXDT_CHECK(html.find(expected_data_uri) != std::string::npos);
+    const auto v1_uri = "data:image/png;base64," + base64_encode(v1_png);
+    WXDT_CHECK(html.find(v1_uri) != std::string::npos);
+    WXDT_CHECK(html.find(v1_fixture_key) == std::string::npos);
+    const fs::path smaller = f.base / "smaller.html";
+    run_exp({"export", "--format", "html", "--embed-media", "--max-embed-bytes", "149",
+             "--out", path_to_utf8(smaller)});
+    const auto small_bytes = checked(read_shared_file_all(smaller));
+    const std::string small_html(small_bytes.begin(), small_bytes.end());
+    WXDT_CHECK(small_html.find(v1_uri) == std::string::npos);
+    WXDT_CHECK(small_html.find("embed_skipped:size_limit") != std::string::npos);
     WXDT_CHECK(html.find("embed_skipped:size_limit") != std::string::npos);
     WXDT_CHECK(html.find(mid_missing + " missing") != std::string::npos);
     WXDT_CHECK(html.find(mid_locked + " key_missing") != std::string::npos);
@@ -1125,6 +1298,8 @@ void test_rest_media_and_cli_export() {
 }  // namespace
 
 void register_p5_tests() {
+  register_test("p5_dat", "v1_fixed_key_padding_and_bounds", test_v1_images);
+  register_test("p5_state", "v1_legacy_refresh_and_events", test_v1_legacy_refresh);
   register_test("p5_dat", "xor_roundtrip_corrupt_aes_unknown", test_dat_decoders);
   register_test("p5_formats", "voice_silk_amr_ffmpeg_fallback_and_mp4_boxes", test_voice_and_mp4);
   register_test("p5_state", "packed_image_variants_and_biz_shard", test_packed_image_variants);
