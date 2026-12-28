@@ -370,6 +370,50 @@ void test_wxkit_offline_and_limits() {
   WXDT_CHECK(over.exit_code == 3 && over.output.find("1024") != std::string::npos);
 }
 
+void test_keystore_path_errors() {
+  TempDir tmp("wxdt_ks_path_");
+  KeyStore ks(tmp.path() / "keys");
+  auto absent = ks.list();
+  WXDT_CHECK(absent && absent.value().empty());
+  WXDT_CHECK(!std::filesystem::exists(ks.config_dir()));
+
+  // A file in place of the config directory and a directory in place of the
+  // storage file must both fail before trying JSON or DPAPI.
+  WXDT_CHECK(write_private_file_atomic(ks.config_dir(), {}));
+  auto bad_dir = ks.check_permissions();
+  WXDT_CHECK(!bad_dir && bad_dir.error().code == ErrorCode::InsecurePermissions);
+  WXDT_CHECK(std::filesystem::remove(ks.config_dir()));
+  WXDT_CHECK(ensure_private_dir(ks.config_dir()));
+  WXDT_CHECK(ensure_private_dir(ks.storage_path()));
+  auto bad_file = ks.list();
+  WXDT_CHECK(!bad_file && bad_file.error().code == ErrorCode::InsecurePermissions);
+  WXDT_CHECK_EQ(bad_file.error().exit_code(), ExitCode::KeyError);
+  WXDT_CHECK(std::filesystem::remove(ks.storage_path()));
+
+#ifndef _WIN32
+  std::filesystem::create_symlink("absent", ks.storage_path());
+  auto dangling = ks.list();
+  WXDT_CHECK(!dangling && dangling.error().code == ErrorCode::InsecurePermissions);
+  WXDT_CHECK(std::filesystem::remove(ks.storage_path()));
+
+  // A failed stat on an intermediate component is not a missing keystore.
+  std::filesystem::create_directory_symlink("loop", tmp.path() / "loop");
+  auto loop = KeyStore(tmp.path() / "loop" / "keys").list();
+  WXDT_CHECK(!loop && loop.error().code == ErrorCode::IoError);
+  WXDT_CHECK_EQ(loop.error().exit_code(), ExitCode::KeyError);
+#endif
+
+  const std::vector<std::uint8_t> corrupt{'W', 'X', 'D', 'T', 'D', 'P', '0', '1', 0};
+  WXDT_CHECK(write_private_file_atomic(ks.storage_path(), corrupt));
+  auto broken = ks.list();
+  WXDT_CHECK(!broken && broken.error().exit_code() == ExitCode::KeyError);
+#ifdef _WIN32
+  WXDT_CHECK_EQ(broken.error().code, ErrorCode::DpapiError);
+#else
+  WXDT_CHECK_EQ(broken.error().code, ErrorCode::StoreCorrupted);
+#endif
+}
+
 void test_overly_permissive_permissions_rejected_on_linux() {
 #ifdef _WIN32
   WXDT_SKIP_TEST("POSIX 0600/0700 chmod test applies to Linux only");
@@ -422,6 +466,7 @@ void test_overly_permissive_permissions_rejected_on_linux() {
 }  // namespace
 
 void register_keystore_tests() {
+  register_test("keystore", "path_errors", test_keystore_path_errors);
   register_test("keystore", "wxkit_page_verification", test_wxkit_page_verification);
   register_test("keystore", "wxkit_offline_and_limits", test_wxkit_offline_and_limits);
   register_test("keystore", "import_discrimination_list_no_leak_verify_remove",

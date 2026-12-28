@@ -88,11 +88,13 @@ struct Error {
       case ErrorCode::IoError:
       case ErrorCode::PermissionDenied:
       case ErrorCode::FileNotFound:
+      case ErrorCode::CryptoError:
+        return layer == ErrorLayer::KeyStore ? ExitCode::KeyError : ExitCode::SourceUnreadable;
+
       case ErrorCode::RootNotFound:
       case ErrorCode::NoAccount:
       case ErrorCode::SnapshotUnstable:
       case ErrorCode::UnsupportedFormat:
-      case ErrorCode::CryptoError:
       case ErrorCode::SqliteError:
       case ErrorCode::StoreNotFound:
         return ExitCode::SourceUnreadable;

@@ -463,31 +463,26 @@ int cmd_doctor(const std::vector<std::string>& args) {
 
   KeyStore ks(keystore_dir);
   std::error_code ec;
-  const bool ks_file_exists = std::filesystem::exists(ks.storage_path(), ec) && !ec;
+  const bool ks_file_exists = std::filesystem::exists(ks.storage_path(), ec);
   auto ks_perm = ks.check_permissions();
-  auto ks_list = ks.list();
+  auto ks_list = ks_perm ? ks.list() : Result<std::vector<KeySummary>>(ks_perm.error());
 
   const std::filesystem::path cache_dir = default_cache_dir();
-  const bool cache_exists = std::filesystem::exists(cache_dir, ec) && !ec;
-  Result<void> cache_perm = cache_exists
-                                ? verify_private_permissions(cache_dir, true)
-                                : Result<void>::success();
+  const bool cache_exists = std::filesystem::exists(cache_dir, ec);
+  auto cache_perm = verify_private_permissions(cache_dir, true);
+  const bool cache_ok = cache_perm.ok() || cache_perm.error().code == ErrorCode::FileNotFound;
 
   DiscoveryOptions disc_opts;
   disc_opts.explicit_root = root_path;
   auto disc_res = Discovery::discover(disc_opts);
 
-  ExitCode final_code = ExitCode::Ok;
-  if (!ks_perm.ok() || !ks_list.ok()) {
-    final_code = ExitCode::KeyError;
-  } else if (!disc_res.ok()) {
-    final_code = disc_res.error().exit_code();
-  }
+  bool key_error = !ks_list.ok();
+  bool unreadable = false;
+  bool empty_account = false;
 
   JsonValue report = JsonValue::make_object();
   JsonValue env_obj = JsonValue::make_object();
   const bool fts = SearchIndex::available();
-  if (!fts && final_code == ExitCode::Ok) final_code = ExitCode::Degraded;
   env_obj.set("fts5_trigram", JsonValue::make_bool(fts));
   env_obj.set("search_degraded", JsonValue::make_bool(!fts));
   env_obj.set("ffmpeg", JsonValue::make_bool(is_ffmpeg_available()));
@@ -513,70 +508,10 @@ int cmd_doctor(const std::vector<std::string>& args) {
 
   JsonValue cache_obj = JsonValue::make_object();
   cache_obj.set("exists", JsonValue::make_bool(cache_exists));
-  cache_obj.set("permissions_ok", JsonValue::make_bool(cache_perm.ok()));
+  cache_obj.set("permissions_ok", JsonValue::make_bool(cache_ok));
   report.set("cache", std::move(cache_obj));
 
-  JsonValue accounts_arr = JsonValue::make_array();
-  if (disc_res.ok()) {
-    for (const auto& acct : disc_res.value()) {
-      const std::string redacted_acct = Discovery::redact_account_id(acct.account_id);
-      JsonValue a_obj = JsonValue::make_object();
-      a_obj.set("account", JsonValue::make_string(redacted_acct));
-      a_obj.set("root",
-                JsonValue::make_string(Discovery::redact_path(acct.root_path, acct.account_id)));
-      a_obj.set("db_count",
-                JsonValue::make_int(static_cast<std::int64_t>(acct.db_files.size())));
-
-      if (acct.db_files.empty() && final_code == ExitCode::Ok) {
-        final_code = ExitCode::Degraded;
-      }
-
-      JsonValue dbs_arr = JsonValue::make_array();
-      if (ks_list.ok()) {
-        auto v_res = ks.verify(acct.db_files);
-        if (v_res.ok()) {
-          const VerifyReport& vr = v_res.value();
-          a_obj.set("matched_dbs", JsonValue::make_int(vr.matched_dbs));
-          a_obj.set("missing_key_dbs", JsonValue::make_int(vr.missing_key_dbs));
-          a_obj.set("hmac_failed_dbs", JsonValue::make_int(vr.hmac_failed_dbs));
-          a_obj.set("unreadable_dbs", JsonValue::make_int(vr.unreadable_dbs));
-
-          if ((vr.missing_key_dbs > 0 || vr.hmac_failed_dbs > 0) &&
-              final_code == ExitCode::Ok) {
-            final_code = ExitCode::KeyError;
-          } else if (vr.unreadable_dbs > 0 && final_code == ExitCode::Ok) {
-            final_code = ExitCode::SourceUnreadable;
-          }
-
-          for (std::size_t idx = 0; idx < vr.items.size(); ++idx) {
-            const auto& item = vr.items[idx];
-            JsonValue d_obj = JsonValue::make_object();
-            d_obj.set("relative_path", JsonValue::make_string(item.relative_path));
-            d_obj.set("kind", JsonValue::make_string(source_db_kind_name(item.kind)));
-            d_obj.set("has_wal", JsonValue::make_bool(acct.db_files[idx].has_wal));
-            d_obj.set("key_status", JsonValue::make_string(db_verify_status_name(item.status)));
-            if (!item.key_id.empty()) {
-              d_obj.set("key_id", JsonValue::make_string(item.key_id));
-              d_obj.set("key_form", JsonValue::make_string(item.key_form));
-            }
-            dbs_arr.push(std::move(d_obj));
-          }
-        }
-      }
-      a_obj.set("databases", std::move(dbs_arr));
-      accounts_arr.push(std::move(a_obj));
-    }
-    report.set("discovery_status", JsonValue::make_string("ok"));
-  } else {
-    report.set("discovery_status", JsonValue::make_string(disc_res.error().code_name()));
-    report.set("discovery_message", JsonValue::make_string(disc_res.error().message));
-  }
-  report.set("accounts", std::move(accounts_arr));
-  report.set("exit_code", JsonValue::make_int(static_cast<int>(final_code)));
-
-  if (json_out) {
-    std::cout << serialize_json(report, true);
-  } else {
+  if (!json_out) {
     std::cout << "=== wxdt doctor (redacted) ===\n"
               << "platform: " << current_platform_name() << "\n"
               << "openssl:  " << openssl_ver << "\n"
@@ -591,34 +526,104 @@ int cmd_doctor(const std::vector<std::string>& args) {
     if (!ks_perm.ok()) {
       std::cout << "  keystore_warning: " << ks_perm.error().message << "\n";
     }
+    if (ks_perm && !ks_list) {
+      std::cout << "  keystore_error: " << ks_list.error().code_name() << "\n";
+    }
     if (!disc_res.ok()) {
       std::cout << "discovery: FAILED (" << disc_res.error().code_name() << ") - "
                 << disc_res.error().message << "\n";
     } else {
       std::cout << "discovery: found " << disc_res.value().size() << " account(s)\n";
-      for (const auto& acct : disc_res.value()) {
-        const std::string red = Discovery::redact_account_id(acct.account_id);
-        std::cout << "  account " << red << " (dbs=" << acct.db_files.size() << "):\n";
-        if (ks_list.ok()) {
-          auto vr = ks.verify(acct.db_files);
-          if (vr.ok()) {
-            for (std::size_t idx = 0; idx < vr.value().items.size(); ++idx) {
-              const auto& it = vr.value().items[idx];
-              std::cout << "    - " << it.relative_path
-                        << " [kind=" << source_db_kind_name(it.kind)
+    }
+  }
+
+  JsonValue accounts_arr = JsonValue::make_array();
+  if (disc_res.ok()) {
+    for (const auto& acct : disc_res.value()) {
+      const std::string redacted_acct = Discovery::redact_account_id(acct.account_id);
+      JsonValue a_obj = JsonValue::make_object();
+      a_obj.set("account", JsonValue::make_string(redacted_acct));
+      a_obj.set("root",
+                JsonValue::make_string(Discovery::redact_path(acct.root_path, acct.account_id)));
+      a_obj.set("db_count",
+                JsonValue::make_int(static_cast<std::int64_t>(acct.db_files.size())));
+
+      if (acct.db_files.empty()) empty_account = true;
+      if (!json_out) {
+        std::cout << "  account " << redacted_acct << " (dbs=" << acct.db_files.size() << "):\n";
+      }
+
+      JsonValue dbs_arr = JsonValue::make_array();
+      if (ks_list.ok()) {
+        auto v_res = ks.verify(acct.db_files);
+        if (!v_res) {
+          // Verification reloads the keystore, which can fail even after a successful list.
+          key_error = true;
+          a_obj.set("verification_error", JsonValue::make_string(v_res.error().code_name()));
+          if (!json_out) {
+            std::cout << "    verification_error: " << v_res.error().code_name() << "\n";
+          }
+        } else {
+          const VerifyReport& vr = v_res.value();
+          a_obj.set("matched_dbs", JsonValue::make_int(vr.matched_dbs));
+          a_obj.set("missing_key_dbs", JsonValue::make_int(vr.missing_key_dbs));
+          a_obj.set("hmac_failed_dbs", JsonValue::make_int(vr.hmac_failed_dbs));
+          a_obj.set("unreadable_dbs", JsonValue::make_int(vr.unreadable_dbs));
+
+          if (vr.missing_key_dbs > 0 || vr.hmac_failed_dbs > 0) key_error = true;
+          if (vr.unreadable_dbs > 0) unreadable = true;
+
+          for (std::size_t idx = 0; idx < vr.items.size(); ++idx) {
+            const auto& item = vr.items[idx];
+            JsonValue d_obj = JsonValue::make_object();
+            d_obj.set("relative_path", JsonValue::make_string(item.relative_path));
+            d_obj.set("kind", JsonValue::make_string(source_db_kind_name(item.kind)));
+            d_obj.set("has_wal", JsonValue::make_bool(acct.db_files[idx].has_wal));
+            d_obj.set("key_status", JsonValue::make_string(db_verify_status_name(item.status)));
+            if (!item.key_id.empty()) {
+              d_obj.set("key_id", JsonValue::make_string(item.key_id));
+              d_obj.set("key_form", JsonValue::make_string(item.key_form));
+            }
+            dbs_arr.push(std::move(d_obj));
+            if (!json_out) {
+              std::cout << "    - " << item.relative_path
+                        << " [kind=" << source_db_kind_name(item.kind)
                         << ", wal=" << (acct.db_files[idx].has_wal ? "yes" : "no")
-                        << ", status=" << db_verify_status_name(it.status);
-              if (!it.key_id.empty()) {
-                std::cout << ", key=" << it.key_id << "(" << it.key_form << ")";
+                        << ", status=" << db_verify_status_name(item.status);
+              if (!item.key_id.empty()) {
+                std::cout << ", key=" << item.key_id << "(" << item.key_form << ")";
               }
               std::cout << "]\n";
             }
           }
         }
       }
+      a_obj.set("databases", std::move(dbs_arr));
+      accounts_arr.push(std::move(a_obj));
     }
+    report.set("discovery_status", JsonValue::make_string("ok"));
+  } else {
+    report.set("discovery_status", JsonValue::make_string(disc_res.error().code_name()));
+    report.set("discovery_message", JsonValue::make_string(disc_res.error().message));
+  }
+  report.set("accounts", std::move(accounts_arr));
+
+  // Resolve once across all accounts. Optional capabilities must never mask failures.
+  ExitCode final_code = ExitCode::Ok;
+  if (key_error) {
+    final_code = ExitCode::KeyError;
+  } else if (!disc_res) {
+    final_code = disc_res.error().exit_code();
+  } else if (unreadable) {
+    final_code = ExitCode::SourceUnreadable;
+  } else if (!fts || empty_account) {
+    final_code = ExitCode::Degraded;
   }
 
+  if (json_out) {
+    report.set("exit_code", JsonValue::make_int(static_cast<int>(final_code)));
+    std::cout << serialize_json(report, true);
+  }
   return static_cast<int>(final_code);
 }
 

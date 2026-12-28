@@ -18,6 +18,20 @@
 
 namespace wxdt::test {
 
+struct DisableFts {
+  std::string old = get_env_utf8("WXDT_DISABLE_FTS");
+  static void set(const char* value) {
+#ifdef _WIN32
+    _putenv_s("WXDT_DISABLE_FTS", value);
+#else
+    if (*value) setenv("WXDT_DISABLE_FTS", value, 1);
+    else unsetenv("WXDT_DISABLE_FTS");
+#endif
+  }
+  DisableFts() { set("1"); }
+  ~DisableFts() { set(old.c_str()); }
+};
+
 struct CmdResult {
   int exit_code = -1;
   std::string output;

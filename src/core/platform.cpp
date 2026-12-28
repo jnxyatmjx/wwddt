@@ -180,7 +180,31 @@ Result<std::vector<std::uint8_t>> query_current_user_token_buf() {
   return buf;
 }
 
+Result<void> check_windows_private_path(const std::filesystem::path& path, bool is_dir) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return Error{ErrorLayer::Platform, ErrorCode::FileNotFound, "Path does not exist"};
+    }
+    return Error{ErrorLayer::Platform,
+                 err == ERROR_ACCESS_DENIED ? ErrorCode::PermissionDenied : ErrorCode::IoError,
+                 "GetFileAttributesW failed with error " + std::to_string(err)};
+  }
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return Error{ErrorLayer::KeyStore, ErrorCode::InsecurePermissions,
+                 "Private path must not be a reparse point"};
+  }
+  const bool directory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (directory != is_dir) {
+    return Error{ErrorLayer::KeyStore, ErrorCode::InsecurePermissions,
+                 is_dir ? "Expected private directory" : "Expected regular file"};
+  }
+  return Result<void>::success();
+}
+
 Result<void> set_windows_owner_only_acl(const std::filesystem::path& path, bool is_dir) {
+  if (auto type = check_windows_private_path(path, is_dir); !type) return type;
   auto tok_res = query_current_user_token_buf();
   if (!tok_res.ok()) {
     return tok_res.error();
@@ -347,7 +371,7 @@ Result<void> ensure_private_file_permissions(const std::filesystem::path& file_p
 
 Result<void> verify_private_permissions(const std::filesystem::path& path, bool is_dir) {
 #ifdef _WIN32
-  (void)is_dir;
+  if (auto type = check_windows_private_path(path, is_dir); !type) return type;
   auto tok_res = query_current_user_token_buf();
   if (!tok_res.ok()) {
     return tok_res.error();
@@ -368,8 +392,9 @@ Result<void> verify_private_permissions(const std::filesystem::path& path, bool 
       nullptr,
       &sd);
   if (rc != ERROR_SUCCESS) {
-    return Error{ErrorLayer::KeyStore, ErrorCode::IoError,
-                 "GetNamedSecurityInfoW failed"};
+    return Error{ErrorLayer::Platform,
+                 rc == ERROR_ACCESS_DENIED ? ErrorCode::PermissionDenied : ErrorCode::IoError,
+                 "GetNamedSecurityInfoW failed with error " + std::to_string(rc)};
   }
   if (dacl == nullptr) {
     if (sd != nullptr) LocalFree(sd);
@@ -379,13 +404,14 @@ Result<void> verify_private_permissions(const std::filesystem::path& path, bool 
   ACL_SIZE_INFORMATION acl_info{};
   if (!GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation)) {
     LocalFree(sd);
-    return Error{ErrorLayer::KeyStore, ErrorCode::IoError,
+    return Error{ErrorLayer::Platform, ErrorCode::IoError,
                  "GetAclInformation failed"};
   }
   for (DWORD i = 0; i < acl_info.AceCount; ++i) {
     void* ace_ptr = nullptr;
     if (!GetAce(dacl, i, &ace_ptr) || ace_ptr == nullptr) {
-      continue;
+      LocalFree(sd);
+      return Error{ErrorLayer::Platform, ErrorCode::IoError, "GetAce failed"};
     }
     auto* hdr = static_cast<ACE_HEADER*>(ace_ptr);
     if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
@@ -410,6 +436,10 @@ Result<void> verify_private_permissions(const std::filesystem::path& path, bool 
   if (::lstat(path.c_str(), &st) != 0) {
     if (errno == ENOENT) {
       return Error{ErrorLayer::Platform, ErrorCode::FileNotFound, "Path does not exist"};
+    }
+    if (errno == EACCES || errno == EPERM) {
+      return Error{ErrorLayer::Platform, ErrorCode::PermissionDenied,
+                   "Permission denied checking private path"};
     }
     return Error{ErrorLayer::Platform, ErrorCode::IoError,
                  "lstat failed: " + std::string(std::strerror(errno))};

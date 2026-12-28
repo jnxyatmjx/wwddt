@@ -1,7 +1,26 @@
 #include "cli_helpers.h"
+#include "core/json_min.h"
+#include "core/keystore.h"
+#include "core/search_index.h"
 
 namespace wxdt::test {
 namespace {
+
+const JsonValue& field(const JsonValue& obj, const char* name) {
+  WXDT_CHECK_MSG(obj.get(name), name);
+  return *obj.get(name);
+}
+
+JsonValue doctor_json(const std::filesystem::path& root, const std::filesystem::path& keys,
+                      const std::filesystem::path& log, int expected) {
+  auto cmd = run_wxdt_cli({"doctor", "--json", "--root", path_to_utf8(root),
+                           "--keystore", path_to_utf8(keys)}, log);
+  WXDT_CHECK_MSG(cmd.exit_code == expected, "exit=" + std::to_string(cmd.exit_code) + cmd.output);
+  auto doc = parse_json(cmd.output);
+  WXDT_CHECK_MSG(doc.ok(), cmd.output);
+  WXDT_CHECK_EQ(field(doc.value(), "exit_code").as_int(), expected);
+  return std::move(doc.value());
+}
 
 void test_cli_end_to_end_and_exit_codes() {
   TempDir tmp("wxdt_cli_");
@@ -56,8 +75,23 @@ void test_cli_end_to_end_and_exit_codes() {
   auto doc_before = run_wxdt_cli(
       {"doctor", "--root", path_to_utf8(xroot), "--keystore", path_to_utf8(ks_dir)},
       log_file);
-  WXDT_CHECK_EQ(doc_before.exit_code, 3);
+  WXDT_CHECK_MSG(doc_before.exit_code == 3,
+                 "exit=" + std::to_string(doc_before.exit_code) + " " + doc_before.output);
+  WXDT_CHECK(doc_before.output.find("status=missing_key") != std::string::npos);
   WXDT_CHECK(doc_before.output.find(secret_acct_name) == std::string::npos);
+  WXDT_CHECK(!std::filesystem::exists(ks_dir));
+  {
+    DisableFts disabled;
+    auto doc = doctor_json(xroot, ks_dir, log_file, 3);
+    WXDT_CHECK(field(field(doc, "environment"), "search_degraded").as_bool());
+    const auto& ks = field(doc, "keystore");
+    WXDT_CHECK(!field(ks, "initialized").as_bool() && field(ks, "permissions_ok").as_bool());
+    WXDT_CHECK_EQ(field(ks, "stored_keys").as_int(), 0);
+    const auto& accounts = field(doc, "accounts").as_array();
+    WXDT_CHECK_EQ(accounts.size(), 1u);
+    WXDT_CHECK_EQ(field(accounts.front(), "missing_key_dbs").as_int(), 2);
+    WXDT_CHECK(!std::filesystem::exists(ks_dir));
+  }
 
   // 3) Import key from file -> exit code 0, output must not leak raw_key_hex.
   const std::filesystem::path key_file = tmp.path() / "key.txt";
@@ -72,7 +106,7 @@ void test_cli_end_to_end_and_exit_codes() {
   WXDT_CHECK_EQ(imp.exit_code, 0);
   WXDT_CHECK(imp.output.find(raw_key_hex) == std::string::npos);
 
-  // 4) key list & key verify & doctor -> all exit 0, zero leakage.
+  // 4) All keys match. Only doctor reports degraded search if trigram is unavailable.
   auto klist = run_wxdt_cli({"key", "list", "--keystore", path_to_utf8(ks_dir)}, log_file);
   WXDT_CHECK_EQ(klist.exit_code, 0);
   WXDT_CHECK(klist.output.find(raw_key_hex) == std::string::npos);
@@ -85,9 +119,15 @@ void test_cli_end_to_end_and_exit_codes() {
   auto doc_ok = run_wxdt_cli(
       {"doctor", "--root", path_to_utf8(xroot), "--keystore", path_to_utf8(ks_dir)},
       log_file);
-  WXDT_CHECK_EQ(doc_ok.exit_code, 0);
+  WXDT_CHECK_EQ(doc_ok.exit_code, SearchIndex::available() ? 0 : 5);
+  WXDT_CHECK(doc_ok.output.find("status=matched") != std::string::npos);
   WXDT_CHECK(doc_ok.output.find(secret_acct_name) == std::string::npos);
   WXDT_CHECK(doc_ok.output.find(raw_key_hex) == std::string::npos);
+  {
+    DisableFts disabled;
+    auto doc = doctor_json(xroot, ks_dir, log_file, 5);
+    WXDT_CHECK(field(field(doc, "environment"), "search_degraded").as_bool());
+  }
 
   // 5) sync --mirror-only -> exit code 0, prints metrics, and writes exact plaintext mirrors.
   auto sync_res = run_wxdt_cli(
@@ -116,6 +156,47 @@ void test_cli_end_to_end_and_exit_codes() {
        "--keystore", path_to_utf8(ks_dir)},
       log_file);
   WXDT_CHECK_EQ(missing_root.exit_code, 4);
+
+  // A stored key with a failed HMAC also takes precedence over degraded search.
+  DisableFts disabled;
+  auto damaged = enc_db;
+  damaged[100] ^= 1u;
+  write_raw_file(acct_dir / "db_storage" / "contact" / "contact.db", damaged);
+  auto doc = doctor_json(xroot, ks_dir, log_file, 3);
+  const auto& accounts = field(doc, "accounts").as_array();
+  WXDT_CHECK_EQ(accounts.size(), 1u);
+  WXDT_CHECK_EQ(field(accounts.front(), "hmac_failed_dbs").as_int(), 1);
+}
+
+void test_doctor_multiple_accounts() {
+  TempDir tmp("wxdt_doctor_");
+  const auto root = tmp.path() / "sources";
+  const auto keys = tmp.path() / "keys";
+  const auto log = tmp.path() / "log";
+  WXDT_CHECK(ensure_private_dir(keys));
+  for (const auto* name : {"a_empty", "b_short", "c_missing"}) {
+    for (const auto* dir : {"message", "contact", "session"}) {
+      std::filesystem::create_directories(root / name / "db_storage" / dir);
+    }
+  }
+  // Discovery sorts accounts by name. Earlier empty or unreadable accounts
+  // must not mask errors in later accounts, even with working FTS.
+  doctor_json(root, keys, log, 5);
+  write_raw_file(root / "b_short" / "db_storage" / "contact" / "contact.db", {});
+  doctor_json(root, keys, log, 4);
+  {
+    DisableFts disabled;
+    doctor_json(root, keys, log, 4);
+    doctor_json(tmp.path() / "absent", keys, log, 4);
+  }
+  write_raw_file(root / "c_missing" / "db_storage" / "contact" / "contact.db",
+                 make_synthetic_plain_page(1, 0x25u));
+  auto doc = doctor_json(root, keys, log, 3);
+  const auto& accounts = field(doc, "accounts").as_array();
+  WXDT_CHECK_EQ(accounts.size(), 3u);
+  WXDT_CHECK_EQ(field(accounts[1], "unreadable_dbs").as_int(), 1);
+  WXDT_CHECK_EQ(field(accounts[2], "missing_key_dbs").as_int(), 1);
+  WXDT_CHECK(!std::filesystem::exists(KeyStore(keys).storage_path()));
 }
 
 void test_sqlite_mirror_integrity_check() {
@@ -169,6 +250,7 @@ void test_sqlite_mirror_integrity_check() {
 void register_cli_and_sqlite_tests() {
   register_test("cli", "end_to_end_commands_redaction_and_exit_codes",
                 test_cli_end_to_end_and_exit_codes);
+  register_test("cli", "doctor_multiple_accounts", test_doctor_multiple_accounts);
   register_test("sqlite_integrity", "mirror_pragma_integrity_check",
                 test_sqlite_mirror_integrity_check);
 }

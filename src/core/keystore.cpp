@@ -33,6 +33,28 @@ namespace {
 constexpr char kDpapiMagic[8] = {'W', 'X', 'D', 'T', 'D', 'P', '0', '1'};
 #endif
 
+// The same platform I/O error has different CLI semantics for keys and source DBs.
+Error keystore_error(Error err) {
+  err.layer = ErrorLayer::KeyStore;
+  return err;
+}
+
+// Only an absent directory or file means an uninitialized store. Check the
+// paths directly so a failed stat or a dangling link cannot look like an empty store.
+Result<bool> checked_storage_exists(const KeyStore& store) {
+  auto dir = verify_private_permissions(store.config_dir(), true);
+  if (!dir) {
+    if (dir.error().code == ErrorCode::FileNotFound) return false;
+    return keystore_error(dir.error());
+  }
+  auto file = verify_private_permissions(store.storage_path(), false);
+  if (!file) {
+    if (file.error().code == ErrorCode::FileNotFound) return false;
+    return keystore_error(file.error());
+  }
+  return true;
+}
+
 Result<std::string> generate_random_key_id() {
   std::array<std::uint8_t, 6> rnd{};
   if (RAND_bytes(rnd.data(), static_cast<int>(rnd.size())) != 1) {
@@ -65,38 +87,21 @@ std::filesystem::path KeyStore::storage_path() const {
 }
 
 Result<void> KeyStore::check_permissions() const {
-  std::error_code ec;
-  if (std::filesystem::exists(config_dir_, ec) && !ec) {
-    auto dir_perm = verify_private_permissions(config_dir_, true);
-    if (!dir_perm.ok()) {
-      return dir_perm.error();
-    }
-  }
-  const std::filesystem::path sp = storage_path();
-  if (std::filesystem::exists(sp, ec) && !ec) {
-    auto file_perm = verify_private_permissions(sp, false);
-    if (!file_perm.ok()) {
-      return file_perm.error();
-    }
-  }
+  auto checked = checked_storage_exists(*this);
+  if (!checked) return checked.error();
   return Result<void>::success();
 }
 
 Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
-  auto perm_res = check_permissions();
-  if (!perm_res.ok()) {
-    return perm_res.error();
-  }
-
-  const std::filesystem::path sp = storage_path();
-  std::error_code ec;
-  if (!std::filesystem::exists(sp, ec) || ec) {
+  auto checked = checked_storage_exists(*this);
+  if (!checked) return checked.error();
+  if (!checked.value()) {
     return std::vector<StoredEntry>{};
   }
 
-  auto raw_res = read_shared_file_all(sp, nullptr);
+  auto raw_res = read_shared_file_all(storage_path(), nullptr);
   if (!raw_res.ok()) {
-    return raw_res.error();
+    return Error{ErrorLayer::KeyStore, raw_res.error().code, "Failed to read keystore file"};
   }
   auto& raw_bytes = raw_res.value();
 
@@ -212,7 +217,7 @@ Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
 Result<void> KeyStore::save_entries(const std::vector<StoredEntry>& entries) const {
   auto dir_res = ensure_private_dir(config_dir_, false);
   if (!dir_res.ok()) {
-    return dir_res.error();
+    return keystore_error(dir_res.error());
   }
   auto perm_res = check_permissions();
   if (!perm_res.ok()) {
@@ -260,15 +265,16 @@ Result<void> KeyStore::save_entries(const std::vector<StoredEntry>& entries) con
   file_bytes.reserve(sizeof(kDpapiMagic) + prot_res.value().size());
   file_bytes.insert(file_bytes.end(), kDpapiMagic, kDpapiMagic + sizeof(kDpapiMagic));
   file_bytes.insert(file_bytes.end(), prot_res.value().begin(), prot_res.value().end());
-  return write_private_file_atomic(storage_path(), file_bytes);
+  auto write_res = write_private_file_atomic(storage_path(), file_bytes);
 #else
   auto write_res = write_private_file_atomic(
       storage_path(),
       Span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()));
   secure_zero_string(serialized);
-  return write_res;
 #endif
+  if (!write_res) return keystore_error(write_res.error());
+  return Result<void>::success();
 }
 
 Result<std::string> KeyStore::upsert_bindings(

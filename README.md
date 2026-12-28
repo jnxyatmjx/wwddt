@@ -8,7 +8,7 @@
   - Account & source database discovery (`db_storage/{message,contact,session}` validation, candidate roots + `--root`).
   - Secure key import, automatic form discrimination (`passphrase` 256,000-round PBKDF2-HMAC-SHA512 vs `raw` 32-byte key), and per-salt key storage:
     - **Linux**: `$XDG_CONFIG_HOME/wxdt/keys.json` (enforces `0700` directory / `0600` file; rejects overly permissive modes).
-    - **Windows**: `%APPDATA%\wxdt\keys.bin` encrypted with DPAPI (current-user scope, `CryptProtectData`) and current-user-only DACL.
+    - **Windows**: `%APPDATA%\wxdt\keys.bin` encrypted with DPAPI (current-user scope, `CryptProtectData`) and current-user-only DACL. Private path checks reject reparse points, including junctions and symbolic links, on the file or directory being checked.
 - **Decryption Engine (`wxdt_core`)**:
   - SQLCipher 4 `PageCodec`: 4096-byte pages, HMAC-SHA512 verification (with little-endian page number), AES-256-CBC decryption, Page 1 SQLite header restoration, 80-byte reserve zeroing. SQLite reserves the page at byte offset `0x40000000` (page 262145). Only an entirely zero-filled page at that position passes through unchanged. Nonzero lock pages and all other pages require a valid HMAC. The same rule applies to committed WAL frames and incremental patches.
   - `WalReplayer`: SQLite WAL parsing (both `0x377f0682` and `0x377f0683` checksum endianness), salt generation checks, cumulative checksum verification, commit-boundary replay, latest-page deduplication, and non-fatal truncation of torn/corrupted tails.
@@ -285,3 +285,5 @@ Or run the test runner binary directly (all suites, or a single suite such as `w
 | `3` | Key / KeyStore error (no match, missing key, HMAC failure, insecure keystore permissions) |
 | `4` | Source unreadable (root/account not found, permission denied, unstable snapshot, unsupported format or failed mirror integrity check) |
 | `5` | Completed with degradation (e.g., partial source failure, missing required fields, WAL tail truncation or `complete_with_index_gaps`) |
+
+For `doctor` without `--probe`, key or keystore errors (3) take priority over unreadable sources (4) across all accounts. An empty account or missing FTS5 trigram support gives 5 only when there are no such errors. A missing keystore is left uninitialized. Each readable database without a matching key reports `missing_key` and causes exit 3.

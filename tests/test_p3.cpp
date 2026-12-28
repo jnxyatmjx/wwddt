@@ -66,19 +66,6 @@ struct Fixture {
   }
 };
 
-struct DisableFts {
-  std::string old = get_env_utf8("WXDT_DISABLE_FTS");
-  static void set(const char* value) {
-#ifdef _WIN32
-    _putenv_s("WXDT_DISABLE_FTS", value);
-#else
-    setenv("WXDT_DISABLE_FTS", value, 1);
-#endif
-  }
-  DisableFts() { set("1"); }
-  ~DisableFts() { set(old.c_str()); }
-};
-
 void test_search() {
   Fixture f;
   auto& db = f.store;
