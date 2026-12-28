@@ -41,6 +41,16 @@ In Windows Command Prompt, replace `<wxid>` with the account directory name and 
 wxdt key import --from-file "%LOCALAPPDATA%\wxkit\accounts\<wxid>\keys.json" --root "%USERPROFILE%\Documents\xwechat_files" --json
 ```
 
+To obtain the database keys with [wxkit](https://github.com/liusheng22/wxkit) first (keep WeChat signed in; add `--wxid <账号目录名>` when multiple accounts exist):
+
+```bat
+wxkit accounts --json
+wxkit keys sync --json
+wxkit keys status --json
+```
+
+`keys sync` collects the keys and saves them to `%LOCALAPPDATA%\wxkit\accounts\<wxid>\keys.json` on Windows; `keys status` should report every database `valid` / `ready`. Then import that file with `wxdt key import` as above. Do not share `keys.json`.
+
 With `--root`, wxdt uses the export's `wxid` under `xwechat_files` or the account directory you select directly. It checks the salt and Page 1 HMAC for each listed database, including duplicates. A missing database, invalid field or failed check affects only that entry. Without `--root`, wxdt imports valid wxkit entries as `unverified` without opening any databases. Run `wxdt key verify --root PATH` later to check them.
 
 The wxkit `--json` report counts newly stored salt bindings in `imported`, errors in `failed` and identical bindings in `skipped`. A conflicting key for an existing salt fails without replacing the stored key. Multiple salts for one passphrase in the export share a key ID. The `results` array gives each entry's `rel_path`, `mode`, `status` and `reason`. Exit code 0 includes repeat imports with no errors, 5 means some entries failed and 3 means all failed or the input was invalid.
@@ -123,6 +133,23 @@ wxdt media key remove --account :default
 ```
 
 All three `media key` commands accept `--keystore DIR` and `--json`. If you choose a custom keystore, pass the same directory to `sync`, `watch`, `serve`, `media extract` and `export --embed-media`. Use `--store-dir` to select the separate directory containing `store.db`.
+
+To obtain the V2 image key with [wxkit](https://github.com/liusheng22/wxkit) first (add `--wxid <账号目录名>` when multiple accounts exist):
+
+```bat
+wxkit media key derive --json
+wxkit media key status --json
+```
+
+`media key derive` derives the account's V2 image key from local data, verifies it against a V2 sample image (auto-found, or pass `--sample <V2_DAT>`), and saves it as `image_key.json` under wxkit's per-account data directory (`accounts\<wxid>\image_key.json`). Import that file unchanged:
+
+```bat
+wxdt media key import --from-file "%LOCALAPPDATA%\wxkit\accounts\<wxid>\image_key.json" --account <wxid> --json
+wxdt sync --root "<xwechat_files路径>"
+wxdt media list --limit 20
+```
+
+Alternatively set the environment variable `WXKIT_IMAGE_AES_KEY` (16 ASCII characters or 32 hex digits); wxdt reads it directly without importing. Do not share `image_key.json`.
 
 - A single text line supplies the AES key as 16 ASCII characters or 32 hexadecimal digits.
 - JSON accepts the same strings in `aes` or an array of 16 integers from 0 to 255, as in wxkit's `image_key.json`. The optional `xor` field accepts an integer from 0 to 255, two hex digits with an optional `0x` prefix, or `null`. Zero is a valid XOR byte.
