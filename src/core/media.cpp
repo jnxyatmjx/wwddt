@@ -1,4 +1,5 @@
 #include "core/media.h"
+#include "core/keystore.h"
 
 #include <openssl/evp.h>
 
@@ -1454,49 +1455,60 @@ bool validate_decoded_image_structure(
   return false;
 }
 
-constexpr std::size_t kV1Header = 15;
-constexpr std::size_t kV1MaxPrefix = 1024 * 1024;
-constexpr std::size_t kV1MaxFile = 64 * 1024 * 1024;
+constexpr std::size_t kDatHeader = 15;
+constexpr std::size_t kDatMaxPrefix = 1024 * 1024;
+constexpr std::size_t kDatMaxFile = 64 * 1024 * 1024;
 
 bool is_v1_dat(Span<const std::uint8_t> head) noexcept {
   constexpr std::uint8_t magic[] = {7, 8, 'V', '1', 8, 7};
   return head.size() >= sizeof(magic) && std::memcmp(head.data(), magic, sizeof(magic)) == 0;
 }
 
-// Include an optional full padding block and at least one plaintext block.
-// If the trailer would overlap the encrypted region this reads through EOF.
-std::size_t v1_probe_size(Span<const std::uint8_t> head, std::uint64_t size) {
-  if (head.size() < kV1Header || head.size() > size || size > kV1MaxFile ||
-      read_le32(head.data() + 10) != 0) return 0;
-  const auto prefix = read_le32(head.data() + 6);
-  if (prefix == 0 || prefix > kV1MaxPrefix || prefix > size - kV1Header) return 0;
-  return std::min<std::size_t>(static_cast<std::size_t>(size), kV1Header + prefix + 32);
+bool is_v2_dat(Span<const std::uint8_t> head) noexcept {
+  constexpr std::uint8_t magic[] = {7, 8, 'V', '2', 8, 7};
+  return head.size() >= sizeof(magic) && std::memcmp(head.data(), magic, sizeof(magic)) == 0;
 }
 
-DatDecodeResult decode_v1_dat(Span<const std::uint8_t> head,
-                              Span<const std::uint8_t> tail, std::uint64_t size) {
+// Include an optional full padding block and at least one plaintext block.
+// If the trailer would overlap the encrypted region this reads through EOF.
+std::size_t dat_probe_size(Span<const std::uint8_t> head, std::uint64_t size) {
+  if (head.size() < kDatHeader || head.size() > size || size > kDatMaxFile ||
+      (is_v1_dat(head) && read_le32(head.data() + 10) != 0)) return 0;
+  const auto prefix = read_le32(head.data() + 6);
+  if (prefix == 0 || prefix > kDatMaxPrefix || prefix > size - kDatHeader) return 0;
+  return std::min<std::size_t>(static_cast<std::size_t>(size), kDatHeader + prefix + 32);
+}
+
+DatDecodeResult decode_aes_dat(Span<const std::uint8_t> head,
+                               Span<const std::uint8_t> tail, std::uint64_t size,
+                               const ImageKey* key) {
   DatDecodeResult result;
   auto& probe = result.probe;
   probe.state = "decode_failed";
-  probe.detail = "Invalid or oversized V1 image";
-  if (head.size() < kV1Header || head.size() > size || size > kV1MaxFile) return result;
+  probe.detail = "Invalid or oversized AES image";
+  if (head.size() < kDatHeader || head.size() > size || size > kDatMaxFile) return result;
   const std::size_t prefix = read_le32(head.data() + 6);
   const std::size_t suffix = read_le32(head.data() + 10);
-  if (prefix == 0 || prefix > kV1MaxPrefix || suffix > size - kV1Header) return result;
+  if (prefix == 0 || prefix > kDatMaxPrefix || suffix > size - kDatHeader) return result;
   const std::size_t aligned = (prefix + 15) / 16 * 16;
-  if (aligned > size - kV1Header - suffix) return result;
-  if (suffix != 0) {
+  if (aligned > size - kDatHeader - suffix) return result;
+  if (suffix != 0 && (!key || !key->has_xor)) {
     probe.state = "key_missing";
-    probe.detail = "V1 image requires a tail key";
+    probe.detail = "Image requires an XOR tail key";
     return result;
   }
-  const auto required = v1_probe_size(head, size);
+  const auto required = dat_probe_size(head, size);
   if (required == 0 || head.size() < required) return result;
 
   // For block-aligned inputs the next block may instead be plaintext.
   // Decrypt it for the padding check only, retaining the original on mismatch.
-  const auto payload = head.subspan(kV1Header);
-  const bool optional_block = prefix == aligned && payload.size() - aligned >= 16;
+  const auto payload = head.subspan(kDatHeader);
+  const bool optional_block = prefix == aligned && payload.size() - aligned >= 16 &&
+                              size - kDatHeader - suffix - aligned >= 16;
+  if (key) {
+    probe.state = "key_missing";
+    probe.detail = "Image key did not match";
+  }
   const std::size_t count = aligned + (optional_block ? 16 : 0);
   static constexpr unsigned char fixed_key[] = "cfcd208495d565ef";
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
@@ -1504,7 +1516,8 @@ DatDecodeResult decode_v1_dat(Span<const std::uint8_t> head,
   std::vector<std::uint8_t> plain(payload.size() + 16);
   int written = 0;
   int final_len = 0;
-  if (!ctx || EVP_DecryptInit_ex(ctx.get(), EVP_aes_128_ecb(), nullptr, fixed_key, nullptr) != 1 ||
+  if (!ctx || EVP_DecryptInit_ex(ctx.get(), EVP_aes_128_ecb(), nullptr,
+                                 key ? key->aes.data() : fixed_key, nullptr) != 1 ||
       EVP_CIPHER_CTX_set_padding(ctx.get(), 0) != 1 ||
       EVP_DecryptUpdate(ctx.get(), plain.data(), &written, payload.data(), static_cast<int>(count)) != 1 ||
       written != static_cast<int>(count) ||
@@ -1522,13 +1535,33 @@ DatDecodeResult decode_v1_dat(Span<const std::uint8_t> head,
   std::copy(payload.begin() + consumed, payload.end(), plain.data() + prefix);
   plain.resize(prefix + (payload.size() - consumed));
 
+  // The bounded head and tail can overlap. Apply the suffix only to the
+  // intersecting bytes of each independent sample, never to the source bytes.
+  std::vector<std::uint8_t> decoded_tail;
+  if (suffix != 0) {
+    const auto start = size - suffix;
+    if (head.size() > start) {
+      const auto overlap = static_cast<std::size_t>(head.size() - start);
+      for (std::size_t i = plain.size() - overlap; i < plain.size(); ++i)
+        plain[i] ^= key->xor_byte;
+    }
+    if (head.size() != size) {
+      decoded_tail.assign(tail.begin(), tail.end());
+      for (std::size_t i = tail.size() - std::min(tail.size(), suffix); i < tail.size(); ++i)
+        decoded_tail[i] ^= key->xor_byte;
+      tail = decoded_tail;
+    }
+  }
   ImageFormat fmt = ImageFormat::None;
   std::uint8_t mask = 0;
   if (!detect_xor_image_magic(plain, fmt, mask) || mask != 0) return result;
   if (head.size() == size) tail = plain;
   probe.detail.clear();
-  if (!validate_decoded_image_structure(fmt, plain, tail, size - kV1Header - consumed + prefix,
-                                        probe.width, probe.height, probe.detail)) return result;
+  if (!validate_decoded_image_structure(fmt, plain, tail, size - kDatHeader - consumed + prefix,
+                                        probe.width, probe.height, probe.detail)) {
+    if (!suffix) probe.state = "decode_failed";
+    return result;
+  }
   probe.mime = image_format_mime(fmt);
   probe.state = "available";
   result.bytes = std::move(plain);
@@ -1541,7 +1574,7 @@ DatImageProbe inspect_dat_image(
     Span<const std::uint8_t> head,
     Span<const std::uint8_t> tail,
     std::uint64_t total_size,
-    const MediaProfile& profile) {
+    const MediaProfile& profile, const ImageKey* image_key) {
   DatImageProbe res;
   if (total_size == 0 || head.empty()) {
     res.state = "decode_failed";
@@ -1550,7 +1583,8 @@ DatImageProbe inspect_dat_image(
   }
 
   // Check encrypted containers before the legacy single-byte format.
-  if (is_v1_dat(head)) return decode_v1_dat(head, tail, total_size).probe;
+  if (is_v1_dat(head)) return decode_aes_dat(head, tail, total_size, nullptr).probe;
+  if (image_key && is_v2_dat(head)) return decode_aes_dat(head, tail, total_size, image_key).probe;
   if (is_v4_aes_dat_header(head, profile)) {
     res.state = "key_missing";
     res.detail = "Encrypted .dat header requires an independent image key";
@@ -1598,8 +1632,10 @@ DatImageProbe inspect_dat_image(
 
 DatDecodeResult decode_dat_image(
     Span<const std::uint8_t> raw_bytes,
-    const MediaProfile& profile) {
-  if (is_v1_dat(raw_bytes)) return decode_v1_dat(raw_bytes, raw_bytes, raw_bytes.size());
+    const MediaProfile& profile, const ImageKey* image_key) {
+  if (is_v1_dat(raw_bytes) || (image_key && is_v2_dat(raw_bytes)))
+    return decode_aes_dat(raw_bytes, raw_bytes, raw_bytes.size(),
+                          is_v2_dat(raw_bytes) ? image_key : nullptr);
   DatDecodeResult out;
   out.probe = inspect_dat_image(raw_bytes, raw_bytes, raw_bytes.size(), profile);
   if (out.probe.state != "available") {
@@ -2263,8 +2299,8 @@ std::string base64_encode(Span<const std::uint8_t> data) {
 
 AccountMediaResolver::AccountMediaResolver(
     fs::path account_root,
-    const MediaProfile& profile)
-    : account_root_(std::move(account_root)), profile_(profile) {}
+    const MediaProfile& profile, std::optional<ImageKey> image_key)
+    : account_root_(std::move(account_root)), profile_(profile), image_key_(std::move(image_key)) {}
 
 void AccountMediaResolver::ensure_dir_index_built() {
   if (dir_index_built_) return;
@@ -2548,7 +2584,8 @@ MediaRecord AccountMediaResolver::probe_resolved_file(
       prev_same_variant->mtime_ns != 0 &&
       prev_same_variant->mtime_ns == fst.mtime_ns &&
       !prev_same_variant->content_hash.empty() &&
-      (prev_same_variant->state != "key_missing" || prev_same_variant->ref_json == rec.ref_json) &&
+      (prev_same_variant->state != "key_missing" ||
+       (!image_key_ && prev_same_variant->ref_json == rec.ref_json)) &&
       prev_same_variant->state != "missing" &&
       prev_same_variant->state != "thumbnail_only") {
     // Note: for voice, re-evaluate ffmpeg availability in case environment changed!
@@ -2597,7 +2634,10 @@ MediaRecord AccountMediaResolver::probe_resolved_file(
   }
 
   if (kind == "image" || kind == "sticker" || variant == "thumbnail") {
-    const auto want = is_v1_dat(head) ? v1_probe_size(head, head_stat.size) : 0;
+    const bool keyed_v2 = image_key_ && is_v2_dat(head);
+    // Recheck V2 on key rotation/removal without persisting a key fingerprint.
+    if (keyed_v2) rec.mtime_ns = 0;
+    const auto want = is_v1_dat(head) || keyed_v2 ? dat_probe_size(head, head_stat.size) : 0;
     std::vector<std::uint8_t> extended;
     if (want > head.size()) {
       SharedFileStat current{};
@@ -2611,7 +2651,7 @@ MediaRecord AccountMediaResolver::probe_resolved_file(
       extended = std::move(data.value());
     }
     const auto ip = inspect_dat_image(extended.empty() ? head : extended, tail_span,
-                                      head_stat.size, profile_);
+                                      head_stat.size, profile_, keyed_v2 ? &*image_key_ : nullptr);
     rec.state = ip.state;
     rec.mime = ip.mime;
     rec.width = ip.width;
@@ -2800,7 +2840,8 @@ Result<MaterializedMedia> materialize_media_for_read(
     const fs::path& cache_dir,
     std::optional<VoiceTranscodeFormat> voice_transcode,
     bool allow_raw_unsupported,
-    std::string* out_failure_state) {
+    std::string* out_failure_state,
+    const fs::path& keystore) {
   auto set_fail = [&](const char* st) {
     if (out_failure_state != nullptr) *out_failure_state = st;
   };
@@ -2884,7 +2925,8 @@ Result<MaterializedMedia> materialize_media_for_read(
   // Image / sticker / thumbnail: decode and validate, cache by content_hash.
   if (record.kind == "image" || record.kind == "sticker" || record.variant == "thumbnail") {
     // Check private decoded media cache first if content_hash is valid hex!
-    if (!cache_dir.empty() && is_safe_hex_token(record.content_hash) && !record.mime.empty()) {
+    if (record.mtime_ns && !cache_dir.empty() && is_safe_hex_token(record.content_hash) &&
+        !record.mime.empty()) {
       const fs::path mc_dir = cache_dir / "media_cache";
       const fs::path cached_file = mc_dir / utf8_to_path(record.content_hash);
       if (verify_private_permissions(mc_dir, true).ok() &&
@@ -2902,7 +2944,7 @@ Result<MaterializedMedia> materialize_media_for_read(
     // based on its new size or the untrusted lengths in a container header.
     const auto read_limit = record.size > 0
                                 ? static_cast<std::size_t>(record.size)
-                                : kV1MaxFile;
+                                : kDatMaxFile;
     auto raw_bytes = read_shared_file_prefix(src_path, read_limit, &raw_st);
     if (!raw_bytes.ok()) {
       set_fail("missing");
@@ -2913,7 +2955,18 @@ Result<MaterializedMedia> materialize_media_for_read(
       set_fail("decode_failed");
       return Error{ErrorLayer::Engine, ErrorCode::IntegrityCheckFailed, "Image size changed during read"};
     }
-    auto dec = decode_dat_image(raw_bytes.value());
+    const bool v2 = is_v2_dat(raw_bytes.value());
+    std::optional<ImageKey> image_key;
+    if (v2) {
+      auto resolved = KeyStore(keystore).resolve_image_key(record.account_id);
+      if (!resolved) {
+        set_fail("key_missing");
+        return resolved.error();
+      }
+      image_key = std::move(resolved.value());
+    }
+    auto dec = decode_dat_image(raw_bytes.value(), MediaProfile::wechat4_default(),
+                                image_key ? &*image_key : nullptr);
     if (dec.probe.state != "available") {
       set_fail(dec.probe.state.c_str());
       if (dec.probe.state == "key_missing") {
@@ -2930,6 +2983,10 @@ Result<MaterializedMedia> materialize_media_for_read(
             ? record.content_hash
             : compute_media_content_hash(raw_bytes.value().size(), raw_bytes.value(),
                                          raw_bytes.value());
+
+    // A decoded V2 cache entry would survive key removal or replacement.
+    if (v2) return MaterializedMedia{dec.probe.mime, dec.bytes.size(), actual_hash,
+                                     {}, std::move(dec.bytes)};
 
     // A renamed encrypted image must never be served from the original file.
     if (!ends_with(ascii_lower(record.local_path), ".dat") && !dec.probe.needs_xor &&

@@ -177,7 +177,7 @@ Result<void> sync_messages(Store& store, const SchemaAdapter& adapter,
 Result<void> import_account(Store& store, const SchemaAdapter& adapter, const Account& account,
                             const DomainNormalizer& normalizer,
                             const std::vector<MirrorDbInput>& inputs, bool full,
-                            AccountSyncResult& result) {
+                            const KeyStore& keys, AccountSyncResult& result) {
   const auto& id = account.account_id;
   AccountRecord record;
   record.account_id = id;
@@ -236,7 +236,10 @@ Result<void> import_account(Store& store, const SchemaAdapter& adapter, const Ac
   if (!previous) return previous.error();
   names.insert(previous.value().begin(), previous.value().end());
 
-  AccountMediaResolver media_resolver(account.root_path);
+  auto image_key = keys.resolve_image_key(id);
+  if (!image_key) return image_key.error();
+  AccountMediaResolver media_resolver(account.root_path, MediaProfile::wechat4_default(),
+                                      std::move(image_key.value()));
   std::set<std::string> touched_media_msgs;
   auto imported = sync_messages(store, adapter, inputs, record, normalizer, names, full,
                                 media_resolver, touched_media_msgs, result);
@@ -434,7 +437,7 @@ Result<SyncReport> SyncService::run(const SyncOptions& options) {
         if (!saved) return saved.error();
       }
       auto imported = import_account(store, adapter, account, normalizer, inputs,
-                                     options.full, result);
+                                     options.full, keys, result);
       if (!imported) return imported.error();
       // Bound large initial imports immediately. Watch also prunes idle stores.
       if (options.full || !options.incremental_mirrors) {

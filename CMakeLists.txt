@@ -85,6 +85,7 @@ add_library(wxdt_core STATIC
   src/core/mirror_writer.cpp
   src/core/key_provider.cpp
   src/core/keystore.cpp
+  src/core/image_key.cpp
   src/core/discovery.cpp
   src/core/sqlite_db.cpp
   src/core/adapter.cpp
@@ -168,6 +169,7 @@ set(WXDT_TEST_SUITES
   p4_watch
   p4_http
   p4_sse
+  image_keys
   p5_dat
   p5_formats
   p5_state

@@ -16,6 +16,7 @@
 #include "core/domain.h"
 #include "core/error.h"
 #include "core/json_min.h"
+#include "core/image_key.h"
 #include "core/platform.h"
 #include "core/span.h"
 
@@ -188,19 +189,20 @@ struct DatDecodeResult {
 };
 
 // Inspects head (and tail when total_size > head.size()) of an image or .dat file.
-// Recognizes plaintext, single-byte XOR and V1 without an XOR suffix.
-// V1 needs the encrypted prefix and up to 32 additional bytes in head.
-// Other encrypted containers remain key_missing.
+// V1 and V2 need the encrypted prefix and up to 32 additional bytes in head.
+// Only V2 uses image_key. A missing or mismatched key leaves it locked.
 DatImageProbe inspect_dat_image(
     Span<const std::uint8_t> head,
     Span<const std::uint8_t> tail,
     std::uint64_t total_size,
-    const MediaProfile& profile = MediaProfile::wechat4_default());
+    const MediaProfile& profile = MediaProfile::wechat4_default(),
+    const ImageKey* image_key = nullptr);
 
 // Decodes a complete image / .dat buffer in memory and validates its full structure.
 DatDecodeResult decode_dat_image(
     Span<const std::uint8_t> raw_bytes,
-    const MediaProfile& profile = MediaProfile::wechat4_default());
+    const MediaProfile& profile = MediaProfile::wechat4_default(),
+    const ImageKey* image_key = nullptr);
 
 // Decodes with an explicit XOR byte and validates magic & structure (returns decode_failed on mismatch).
 DatDecodeResult decode_dat_image_with_xor(
@@ -268,7 +270,8 @@ class AccountMediaResolver {
  public:
   explicit AccountMediaResolver(
       std::filesystem::path account_root,
-      const MediaProfile& profile = MediaProfile::wechat4_default());
+      const MediaProfile& profile = MediaProfile::wechat4_default(),
+      std::optional<ImageKey> image_key = std::nullopt);
 
   // Resolves & probes `original` (and optional `thumbnail` and `hd`) MediaRecord rows for one message.
   // Only stats and reads bounded headers/tails.
@@ -306,6 +309,7 @@ class AccountMediaResolver {
 
   std::filesystem::path account_root_;
   const MediaProfile& profile_;
+  std::optional<ImageKey> image_key_;
   bool dir_index_built_ = false;
   // lowercase filename -> list of account-relative forward-slash paths
   std::map<std::string, std::vector<std::string>> filename_index_;
@@ -326,7 +330,7 @@ struct MaterializedMedia {
 // Materializes a media record for REST serving, CLI `media extract`, or HTML `--embed-media`:
 // - Re-validates `local_path` against `account_root` (anti-traversal & anti-symlink-escape).
 // - Decodes `.dat` images on demand and caches decoded bytes under `<cache_dir>/media_cache/<content_hash>` (0600)
-//   when `cache_dir` is non-empty and writable.
+//   when `cache_dir` is non-empty and writable. V2 always rechecks the current key in memory.
 // - Optionally transcodes voice via `ffmpeg` when `voice_transcode` is set.
 // - If `allow_raw_unsupported` is true (for `wxdt media extract` without transcode), allows raw extraction
 //   of `unsupported` files that exist locally (such as SILK/AMR when ffmpeg is absent).
@@ -336,6 +340,7 @@ Result<MaterializedMedia> materialize_media_for_read(
     const std::filesystem::path& cache_dir = {},
     std::optional<VoiceTranscodeFormat> voice_transcode = std::nullopt,
     bool allow_raw_unsupported = false,
-    std::string* out_failure_state = nullptr);
+    std::string* out_failure_state = nullptr,
+    const std::filesystem::path& keystore = default_config_dir());
 
 }  // namespace wxdt

@@ -14,6 +14,7 @@ struct ExportOptions {
   bool force = false;
   bool embed_media = false;
   std::size_t max_embed_bytes = 2 * 1024 * 1024;
+  std::filesystem::path keystore = default_config_dir();
 };
 
 struct ExportReport {

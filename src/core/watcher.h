@@ -30,6 +30,7 @@ class Watcher {
   void stop();
   std::map<std::string, WatchHealth> health() const;
   EventBus& bus() { return bus_; }
+  const std::filesystem::path& keystore() const { return options_.sync.keystore; }
   std::filesystem::path path() const { return options_.sync.out / "store.db"; }
  private:
   void run(Account account, bool maintenance);

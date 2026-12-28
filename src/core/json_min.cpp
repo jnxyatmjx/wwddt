@@ -1,6 +1,7 @@
 #include "core/json_min.h"
 
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 
 namespace wxdt {
@@ -9,7 +10,8 @@ namespace {
 
 class JsonParser {
  public:
-  JsonParser(std::string_view src, std::size_t max_items) : src_(src), max_items_(max_items) {}
+  JsonParser(std::string_view src, std::size_t max_items, bool strict_integers)
+      : src_(src), max_items_(max_items), strict_integers_(strict_integers) {}
 
   Result<JsonValue> parse_root() {
     skip_ws();
@@ -122,6 +124,7 @@ class JsonParser {
   Result<std::string> parse_string() {
     ++pos_;  // skip opening '"'
     std::string out;
+    if (strict_integers_) out.reserve(64);
     while (pos_ < src_.size()) {
       const char c = src_[pos_++];
       if (c == '"') {
@@ -213,8 +216,19 @@ class JsonParser {
     if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') {
       return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted, "Invalid JSON number"};
     }
+    const auto digits = pos_;
     while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
       ++pos_;
+    }
+    if (strict_integers_) {
+      if (pos_ - digits > 1 && src_[digits] == '0')
+        return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted, "Leading zero in integer"};
+      std::uint64_t value = 0;
+      auto parsed = std::from_chars(src_.data() + start, src_.data() + pos_, value);
+      if (parsed.ec != std::errc{})
+        return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted, "Expected unsigned integer"};
+      if (value > INT64_MAX) return JsonValue::make_uint(value);
+      return JsonValue::make_int(static_cast<std::int64_t>(value));
     }
     if (pos_ < src_.size() && (src_[pos_] == '.' || src_[pos_] == 'e' || src_[pos_] == 'E')) {
       // Fractional/exponent numbers are skipped and stored truncated to 0 if ever present.
@@ -292,6 +306,8 @@ class JsonParser {
       ++pos_;
       auto val = parse_value(depth);
       if (!val.ok()) return val.error();
+      if (strict_integers_ && obj.get(key.value()))
+        return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted, "Duplicate JSON field"};
       obj.set(std::move(key.value()), std::move(val.value()));
       skip_ws();
       if (pos_ < src_.size() && src_[pos_] == ',') {
@@ -309,10 +325,15 @@ class JsonParser {
 
   std::string_view src_;
   std::size_t max_items_;
+  bool strict_integers_;
   std::size_t pos_ = 0;
 };
 
-void serialize_impl(const JsonValue& v, std::string& out, bool pretty, int indent) {
+template <typename Output>
+void append_escaped(Output& out, std::string_view s);
+
+template <typename Output>
+void serialize_impl(const JsonValue& v, Output& out, bool pretty, int indent) {
   const auto write_indent = [&](int lvl) {
     if (pretty) {
       out.append(static_cast<std::size_t>(lvl * 2), ' ');
@@ -328,9 +349,12 @@ void serialize_impl(const JsonValue& v, std::string& out, bool pretty, int inden
     case JsonValue::Kind::Int:
       out.append(std::to_string(v.as_int()));
       break;
+    case JsonValue::Kind::Uint:
+      out.append(std::to_string(v.as_uint()));
+      break;
     case JsonValue::Kind::String:
       out.push_back('"');
-      out.append(json_escape_string(v.as_string()));
+      append_escaped(out, v.as_string());
       out.push_back('"');
       break;
     case JsonValue::Kind::Array: {
@@ -362,7 +386,7 @@ void serialize_impl(const JsonValue& v, std::string& out, bool pretty, int inden
       for (std::size_t i = 0; i < obj.size(); ++i) {
         write_indent(indent + 1);
         out.push_back('"');
-        out.append(json_escape_string(obj[i].first));
+        append_escaped(out, obj[i].first);
         out.append(pretty ? "\": " : "\":");
         serialize_impl(obj[i].second, out, pretty, indent + 1);
         if (i + 1 < obj.size()) out.push_back(',');
@@ -375,11 +399,8 @@ void serialize_impl(const JsonValue& v, std::string& out, bool pretty, int inden
   }
 }
 
-}  // namespace
-
-std::string json_escape_string(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
+template <typename Output>
+void append_escaped(Output& out, std::string_view s) {
   for (char ch : s) {
     const auto uc = static_cast<unsigned char>(ch);
     switch (ch) {
@@ -415,10 +436,26 @@ std::string json_escape_string(std::string_view s) {
         break;
     }
   }
+}
+
+// Count first so serialization never reallocates a buffer containing secrets.
+struct JsonSize {
+  std::size_t bytes = 0;
+  void push_back(char) { ++bytes; }
+  void append(std::string_view text) { bytes += text.size(); }
+  void append(std::size_t n, char) { bytes += n; }
+};
+
+}  // namespace
+
+std::string json_escape_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  append_escaped(out, s);
   return out;
 }
 
-Result<JsonValue> parse_json(std::string_view input, std::size_t max_items) {
+Result<JsonValue> parse_json(std::string_view input, std::size_t max_items, bool strict_integers) {
   // Skip UTF-8 BOM if present.
   if (input.size() >= 3 &&
       static_cast<unsigned char>(input[0]) == 0xefu &&
@@ -426,12 +463,17 @@ Result<JsonValue> parse_json(std::string_view input, std::size_t max_items) {
       static_cast<unsigned char>(input[2]) == 0xbfu) {
     input.remove_prefix(3);
   }
-  JsonParser parser(input, max_items);
+  JsonParser parser(input, max_items, strict_integers);
   return parser.parse_root();
 }
 
-std::string serialize_json(const JsonValue& value, bool pretty) {
+std::string serialize_json(const JsonValue& value, bool pretty, bool preallocate) {
   std::string out;
+  if (preallocate) {
+    JsonSize size;
+    serialize_impl(value, size, pretty, 0);
+    out.reserve(size.bytes + (pretty ? 1 : 0));
+  }
   serialize_impl(value, out, pretty, 0);
   if (pretty) {
     out.push_back('\n');

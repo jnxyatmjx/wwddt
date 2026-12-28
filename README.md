@@ -17,7 +17,7 @@
 - **P2** adds schema probing, contact and group normalization, cross-shard message timelines, revisions, recalls and per-table checkpoints.
 - **P3** adds offline full-text search and streaming exports in four formats.
 - **P4** adds incremental watch, a durable event log and a local HTTP/1.1 API with SSE.
-- **P5** adds offline media indexing, a 6-state media state machine (`media.updated` events), single-byte XOR and fixed-key V1 image decoding, SILK/AMR header detection with optional system `ffmpeg` voice transcoding, minimal MP4 metadata parsing (`mvhd`/`tkhd`), `GET/HEAD /api/v1/media/{id}`, `wxdt media list/extract`, and real media state / optional HTML `--embed-media` exports.
+- **P5** adds offline media indexing, a 6-state media state machine (`media.updated` events), single-byte XOR, fixed-key V1 and user-key V2 image decoding, SILK/AMR header detection with optional system `ffmpeg` voice transcoding, minimal MP4 metadata parsing (`mvhd`/`tkhd`), `GET/HEAD /api/v1/media/{id}`, `wxdt media list/extract`, and real media state / optional HTML `--embed-media` exports.
 - **P1 commands**
   - `wxdt doctor [--root PATH] [--keystore DIR] [--json]`
   - `wxdt key import (--from-file PATH | --stdin) [--root PATH] [--keystore DIR] [--json]`
@@ -28,7 +28,7 @@
 
 ---
 
-## Import keys
+## Import database keys
 
 Use `--from-file PATH` or pipe the file into `--stdin`. Both accept up to 4 MiB and 1024 entries. Keep key files private and never put a key on the command line.
 
@@ -92,7 +92,7 @@ Check `accounts[].databases[].integrity_check` in `doctor --probe` or `databases
 
 Run `sync --full` once after upgrading to rebuild older media references from the source rows. Subsequent syncs check indexed paths even when the message text is unchanged. If only a media file changes, `watch` and `serve` pick it up on the next database-triggered sync or periodic reconciliation. Run `sync` to refresh immediately.
 
-An ordinary `sync` rechecks older `key_missing` image records once, even if file sizes and timestamps are unchanged. A successfully decoded image becomes `available`. If only the thumbnail is present and decodes successfully, the original row becomes `thumbnail_only`. Each changed row emits a `media.updated` event. Repeating the sync with unchanged files emits no duplicate events.
+An ordinary `sync` rechecks `key_missing` images when a key is available, even if file sizes and timestamps are unchanged. A successfully decoded image becomes `available`. If only the thumbnail is present and decodes successfully, the original row becomes `thumbnail_only`. Each changed row emits a `media.updated` event. Repeating the sync with unchanged files emits no duplicate events.
 
 For images, wxdt first tries `msg/attach/<md5(username)>/<YYYY-MM>/Img/<hash>.dat`, using the UTF-8 conversation username and the message month in local time. The siblings `<hash>_t.dat` and `<hash>_h.dat` have separate `thumbnail` and `hd` IDs. The provisional parser looks for up to 16 distinct runs of exactly 32 ASCII hex digits in the binary `packed_info_data` and matches them against local filenames. The XML `md5` is a CDN content digest and is ignored for local lookup. The binary structure and month boundaries still need local verification.
 
@@ -108,6 +108,39 @@ wxdt media extract <MEDIA_ID> --out /private/photo.jpg --store-dir /private/wxdt
 wxdt media extract <VOICE_MEDIA_ID> --format wav --out /private/clip.wav --store-dir /private/wxdt --force
 ```
 
+### Import a V2 image key
+
+Use a key you supply yourself. The image key is independent of the database keys. Pass exactly one of `--from-file PATH` or `--stdin`. Both accept up to 64 KiB. Keep input files private. The CLI rejects inline keys.
+
+```bash
+wxdt media key import --from-file /private/image_key.json --account example_id --json
+wxdt media key import --stdin < /private/image-key.txt
+wxdt media key list --json
+wxdt sync --root /path/to/xwechat_files --out /private/wxdt
+wxdt media extract <MEDIA_ID> --store-dir /private/wxdt --out /private/photo.png
+wxdt media key remove --account example_id
+wxdt media key remove --account :default
+```
+
+All three `media key` commands accept `--keystore DIR` and `--json`. If you choose a custom keystore, pass the same directory to `sync`, `watch`, `serve`, `media extract` and `export --embed-media`. Use `--store-dir` to select the separate directory containing `store.db`.
+
+- A single text line supplies the AES key as 16 ASCII characters or 32 hexadecimal digits.
+- JSON accepts the same strings in `aes` or an array of 16 integers from 0 to 255, as in wxkit's `image_key.json`. The optional `xor` field accepts an integer from 0 to 255, two hex digits with an optional `0x` prefix, or `null`. Zero is a valid XOR byte.
+- A JSON `account` names the account directory and must agree with `--account` if both are present. Omit both to import a shared key. The list shows this entry as `:default` so an account named `default` remains isolated. Importing again replaces the entry for that scope.
+- The optional wxkit `checksum` requires `sample_sha256` and `updated_at`. wxdt compares it with the lowercase SHA-256 hex digest of the 16 AES bytes, the optional XOR byte, the ASCII text of `sample_sha256` and the unsigned 64-bit timestamp in little-endian order, concatenated without separators. Without a checksum, the metadata may be omitted. Invalid input exits with 2. A checksum mismatch exits with 3 and leaves the store unchanged.
+
+Example JSON with synthetic values
+
+```json
+{"account":"example_id","aes":"0123456789abcdef","xor":"0xa7"}
+```
+
+The account entry takes priority over the shared entry. If neither exists, wxdt reads `WXDT_IMAGE_AES_KEY`, then `WXKIT_IMAGE_AES_KEY`, using the same ASCII or hex format. Environment keys stay in memory and do not appear in `list`. The list only reports the account, AES and XOR presence, and import time.
+
+Linux stores imported keys in `image_keys.json` with mode `0600` inside the private keystore directory. Windows protects `image_keys.bin` with current-user DPAPI and a private DACL. V2 reads use the current key and keep decoded bytes out of the disk cache. Removing a key leaves previously extracted files and HTML exports intact.
+
+Run a normal `sync` after importing, replacing or removing a key. Unchanged source files are rechecked. Without a matching AES key or a required XOR byte, V2 stays `key_missing`.
+
 ### Media states
 
 Each indexed item in `store.db` (`media` table, with `kind` in `image|voice|video|file|sticker` and `variant` in `original|thumbnail|hd`) tracks one of six explicit states. State transitions when local files appear, disappear or change on subsequent syncs emit `media.updated` events to the durable event log and SSE stream:
@@ -117,15 +150,15 @@ Each indexed item in `store.db` (`media` table, with `kind` in `image|voice|vide
 | `available` | Local file exists and header/structure validation (or transcoding support) succeeded |
 | `thumbnail_only` | Only a usable `thumbnail` exists locally |
 | `missing` | No local file exists under the account directory (never fetched over the network) |
-| `key_missing` | The encrypted file was located but a required key is unavailable. This includes V2 and V1 with an XOR suffix. |
+| `key_missing` | The encrypted file was located but a required key is unavailable. This includes V2 with a missing or mismatched key and V1 with an XOR suffix. |
 | `unsupported` | Unrecognized container format, or SILK/AMR voice when system `ffmpeg` is unavailable |
-| `decode_failed` | An image failed structural checks, or the V1 container exceeded a size limit |
+| `decode_failed` | An image failed structural checks, or the V1/V2 container exceeded a size limit |
 
 ### Formats and optional `ffmpeg`
 
-- **Images**. wxdt recognizes JPEG, PNG, GIF, WebP and BMP in plaintext, legacy single-byte XOR files and V1 `.dat` files without an XOR suffix. It checks the signature and basic structure and reads dimensions where available. Thumbnails come from existing files on disk.
-- **V1**. OpenSSL EVP decrypts the fixed-key AES-128-ECB prefix. The decoder checks PKCS#7 padding and accepts aligned prefixes with or without an extra padding block. The declared prefix is limited to 1 MiB and the source file to 64 MiB. Sync may extend the header read to cover the encrypted prefix plus up to 47 bytes for the header, padding and following data. The index records the source size. CLI extraction, HTTP responses and HTML embedding use the same decoder and the decoded byte count, including for HTTP ranges and the HTML size limit.
-- **V2 and unknown keys**. wxdt does not scan `kvcomm` or recover missing tail keys. For `key_missing` images, extraction exits with code 3, the HTTP endpoint returns 409 and HTML shows a placeholder.
+- **Images**. wxdt recognizes JPEG, PNG, GIF, WebP and BMP in plaintext, legacy single-byte XOR files, V1 `.dat` files without an XOR suffix and V2 files with a supplied key. It checks the signature and basic structure and reads dimensions where available. Thumbnails come from existing files on disk.
+- **V1 and V2**. OpenSSL EVP decrypts the AES-128-ECB prefix. V1 uses a fixed key. V2 uses the selected image key and applies its XOR byte only to the declared tail. The decoder checks PKCS#7 padding and accepts aligned prefixes with or without an extra padding block. The declared prefix is limited to 1 MiB and the source file to 64 MiB. Sync may extend the header read to cover the encrypted prefix plus up to 47 bytes for the header, padding and following data. The index records the source size. CLI extraction, HTTP responses and HTML embedding use the same decoder and the decoded byte count, including for HTTP ranges and the HTML size limit.
+- **Unavailable keys**. wxdt does not scan `kvcomm` or recover missing tail keys. For `key_missing` images, extraction exits with code 3, the HTTP endpoint returns 409 and HTML shows a placeholder.
 - **Voice (`SILK` / `AMR`) & optional `ffmpeg`**: Detects `#!SILK_V3` (including WeChat `\x02#!SILK_V3`) and `#!AMR` / `#!AMR-WB` headers; duration prefers message XML fields (`voicelength`). System `ffmpeg` is **optional** (reported by `wxdt doctor --json` as `environment.ffmpeg`, overrideable via `WXDT_FFMPEG_PATH` or disabled via `WXDT_DISABLE_FFMPEG=1`):
   - When `ffmpeg` is available, `wxdt` can invoke it as a non-shell subprocess (with timeout and `0700`/`0600` private temporary staging) for OGG/Opus preview (`?transcode=ogg` or `--format ogg`) or WAV export (`--format wav`).
   - Sync marks SILK/AMR as `unsupported` when `ffmpeg` is absent. If the executable is present, codec support is checked at conversion time. A failed conversion returns `unsupported` without changing the indexed state. Raw files remain extractable via `wxdt media extract <MEDIA_ID> --out raw.silk` (mode `0600`).
@@ -193,7 +226,7 @@ Use HTTP/1.1 GET with the actual host and port, for example `Host: 127.0.0.1:POR
 | `/api/v1/contacts` | `search`, `limit`, `cursor` | `contacts` in display name order |
 | `/api/v1/conversations/{id}/messages` | `limit`, `before`, `account` | `messages` in chronological order within each page. Supply `account` for ambiguous IDs |
 | `/api/v1/search` | Required `q`, optional `conv`, `sender`, `from`, `to`, `type`, `limit`, `cursor` | `hits`, snippets, `mode`, `degraded`. Same time and short-query restrictions as CLI search |
-| `/api/v1/media/{id}` | Optional `transcode=ogg\|wav` (voice) | Supports `GET` and `HEAD`, `Range` (`206` / `416`), `ETag` / `If-None-Match` (`304`), real `Content-Type` (on-demand `.dat` decode cached in `<cache>/media_cache/<content_hash>`). Returns `404` (`missing` / `thumbnail_only`) or `409` (`key_missing` / `unsupported` / `decode_failed`) JSON when unavailable |
+| `/api/v1/media/{id}` | Optional `transcode=ogg\|wav` (voice) | Supports `GET` and `HEAD`, `Range` (`206` / `416`), `ETag` / `If-None-Match` (`304`), real `Content-Type` (V2 decoded in memory, other `.dat` images cached in `<cache>/media_cache/<content_hash>`). Returns `404` (`missing` / `thumbnail_only`) or `409` (`key_missing` / `unsupported` / `decode_failed`) JSON when unavailable |
 | `/api/v1/status` | None | `watch` with per-account status, sync times, counters and errors, `min_cursor`, `max_cursor`, `degraded`, `search_degraded` |
 | `/api/v1/events` | Optional integer `cursor` | SSE stream |
 
@@ -271,7 +304,7 @@ Run the full synthetic test suite via CTest (uses zero real user data):
 ctest --test-dir build --output-on-failure
 ```
 
-Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `zstd`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`):
+Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `zstd`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`, `image_keys`, `p5_dat`, `p5_formats`, `p5_state`, `p5_media`):
 
 ```bash
 ./build/wxdt_tests

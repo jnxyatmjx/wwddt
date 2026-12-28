@@ -20,6 +20,7 @@
 #include "core/exporter.h"
 #include "core/http_server.h"
 #include "core/media.h"
+#include "core/rest.h"
 #include "sync_fixture.h"
 
 namespace wxdt::test {
@@ -146,7 +147,8 @@ Bytes xor_encode(const Bytes& src, std::uint8_t key) {
 
 constexpr char v1_fixture_key[] = "cfcd208495d565ef";
 
-Bytes make_v1(const Bytes& image, std::size_t prefix, bool padding = true) {
+Bytes make_v1(const Bytes& image, std::size_t prefix, bool padding = true,
+              const char* aes = v1_fixture_key) {
   WXDT_CHECK(prefix <= image.size());
   Bytes file(15 + prefix + 32, 0);
   std::memcpy(file.data(), "\x07\x08V1\x08\x07", 6);
@@ -155,7 +157,7 @@ Bytes make_v1(const Bytes& image, std::size_t prefix, bool padding = true) {
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
       EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
   WXDT_CHECK(ctx && EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_ecb(), nullptr,
-      reinterpret_cast<const unsigned char*>(v1_fixture_key), nullptr) == 1);
+      reinterpret_cast<const unsigned char*>(aes), nullptr) == 1);
   WXDT_CHECK(EVP_CIPHER_CTX_set_padding(ctx.get(), padding ? 1 : 0) == 1);
   int count = 0, extra = 0;
   WXDT_CHECK(EVP_EncryptUpdate(ctx.get(), file.data() + 15, &count, image.data(),
@@ -259,6 +261,268 @@ struct ScopedEnv {
 #endif
   }
 };
+
+constexpr char image_secret[] = "TestImageKey1234";
+constexpr char image_hex[] = "54657374496d6167654b657931323334";
+
+Bytes make_v2(const Bytes& image, std::size_t prefix, bool padding, std::size_t suffix) {
+  WXDT_CHECK(prefix + suffix <= image.size());
+  auto file = make_v1(image, prefix, padding, image_secret);
+  file[3] = '2';
+  write_le32(file.data() + 10, static_cast<std::uint32_t>(suffix));
+  for (std::size_t i = file.size() - suffix; i < file.size(); ++i) file[i] ^= 0xa7;
+  return file;
+}
+
+void test_image_key_cli() {
+  TempDir temp("wxdt_image_keys_");
+  const auto dir = temp.path() / "private";
+  const auto input = temp.path() / "input";
+  auto write = [&](const std::string& text) {
+    write_raw_file(input, {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+  };
+  auto cli = [&](std::vector<std::string> args, int code = 0) {
+    args.insert(args.begin(), {"media", "key"});
+    args.insert(args.end(), {"--keystore", path_to_utf8(dir)});
+    auto run = run_wxdt_cli(args, temp.path() / "capture", input);
+    WXDT_CHECK(run.output.find(image_secret) == std::string::npos);
+    WXDT_CHECK(run.output.find(image_hex) == std::string::npos);
+    WXDT_CHECK(run.output.find("0001020304050607") == std::string::npos);
+    WXDT_CHECK(run.output.find("7929f52d") == std::string::npos);
+    WXDT_CHECK_MSG(run.exit_code == code, run.output);
+    return run.output;
+  };
+  KeyStore keys(dir);
+  const std::vector<std::string> from_file{"import", "--from-file", path_to_utf8(input), "--json"};
+  write(std::string(image_secret) + "\r\n");
+  cli({"import", image_secret, "--json"}, 2);
+  cli({"import", std::string("--aes=") + image_secret}, 2);
+  cli({"import", "--key", image_secret}, 2);
+  cli({"import", "--stdin", "--from-file", path_to_utf8(input)}, 2);
+  cli({"remove"}, 2);
+  cli(from_file);
+  WXDT_CHECK(bytes_to_hex(checked(keys.resolve_image_key("other"))->aes) == image_hex);
+  write(image_hex);
+  cli({"import", "--stdin", "--account", "second"});
+  WXDT_CHECK(bytes_to_hex(checked(keys.resolve_image_key("second"))->aes) == image_hex);
+  const std::string wxkit =
+      R"({"account":"first","aes":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],)"
+      R"("sample_sha256":"AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb",)";
+  write(wxkit + R"("xor":null,"updated_at":1700000000,)"
+        R"("checksum":"2729c7185f6a15e7b332dfe387363f383d8c506652bc00c526461bf48b69e011"})");
+  cli(from_file);
+  WXDT_CHECK(!checked(keys.resolve_image_key("first"))->has_xor);
+  write(wxkit + R"("xor":0,"updated_at":18446744073709551615,)"
+        R"("checksum":"8416bb86740e0fb7bc1fc5d0cf1acd14770172de15994d6a5ab8303b623111de"})");
+  cli(from_file);
+  WXDT_CHECK(checked(keys.resolve_image_key("first"))->has_xor);
+  const auto valid = wxkit + R"("xor":167,"updated_at":1700000000,)"
+      R"("checksum":"7929f52dcfc392e6a2022b6fef5fcd54236d9bd3ff73f0979abb85157a0589db"})";
+  write(valid);
+  cli({"import", "--stdin", "--account", "second"}, 2);
+  cli({"import", "--stdin", "--account", "first"});
+  write(valid.substr(0, valid.size() - 3) + "a\"}");
+  WXDT_CHECK(cli(from_file, 3).find("checksum") != std::string::npos);
+  auto first = checked(keys.resolve_image_key("first"));
+  WXDT_CHECK(first && first->has_xor && first->xor_byte == 167 && first->aes.back() == 15);
+  auto list = checked(parse_json(cli({"list", "--json"})));
+  WXDT_CHECK(list.is_array() && list.as_array().size() == 3);
+  for (const auto& row : list.as_array()) {
+    WXDT_CHECK(row.as_object().size() == 4 && row.get("account") && row.get("has_aes") &&
+               row.get("has_xor") && row.get("imported_at"));
+    WXDT_CHECK(row.get("has_aes")->as_bool() && !row.get("imported_at")->as_string().empty());
+    WXDT_CHECK(row.get("has_xor")->as_bool() == (row.get("account")->as_string() == "first"));
+  }
+  cli({"list"});
+  WXDT_CHECK(checked(keys.list()).empty());
+#ifdef _WIN32
+  const auto storage = dir / "image_keys.bin";
+  const auto bytes = checked(read_shared_file_all(storage));
+  WXDT_CHECK(std::string(bytes.begin(), bytes.end()).find(image_hex) == std::string::npos);
+#else
+  const auto storage = dir / "image_keys.json";
+  struct stat st{};
+  WXDT_CHECK(stat(storage.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+  WXDT_CHECK(chmod(storage.c_str(), 0644) == 0);
+  cli({"list"}, 3);
+  WXDT_CHECK(chmod(storage.c_str(), 0600) == 0);
+#endif
+  WXDT_CHECK(verify_private_permissions(storage, false));
+  for (const auto* bad : {"256", "-1", "1.5", "true", "\"0x0\"", "\"xx\""}) {
+    write(std::string(R"({"aes":"TestImageKey1234","xor":)") + bad + "}");
+    WXDT_CHECK(cli(from_file, 2).find("xor") != std::string::npos);
+  }
+  for (const auto* bad : {"short", "TestImageKey1234\nsecond", R"({"aes":[1,2,3]})",
+                          R"({"aes":"TestImageKey1234","aes":"TestImageKey1234"})",
+                          R"({"aes":"TestImageKey1234","account":"../bad"})",
+                          R"({"aes":"TestImageKey1234","updated_at":-1})"}) {
+    write(bad);
+    cli(from_file, 2);
+  }
+  std::string full = R"({"aes":"54657374496d6167654b657931323334","xor":"a7"})";
+  full.resize(kMaxImageKeyInput, ' ');
+  write(full);
+  cli(from_file);
+  write(full + " ");
+  cli(from_file, 2);
+  cli({"import", "--stdin"}, 2);
+  cli({"remove", "--account", "first", "--json"});
+  WXDT_CHECK(bytes_to_hex(checked(keys.resolve_image_key("first"))->aes) == image_hex);
+  cli({"remove", "--account", ":default"});
+  cli({"remove", "--account", "second"});
+  WXDT_CHECK(checked(keys.list_image_keys()).empty());
+}
+
+void test_v2_decoder() {
+  ImageKey key;
+  std::memcpy(key.aes.data(), image_secret, 16);
+  key.has_xor = true;
+  key.xor_byte = 0xa7;
+  ImageKey wrong = key;
+  wrong.aes[0] ^= 1;
+  const auto& profile = MediaProfile::wechat4_default();
+  const auto png = make_synthetic_png(32, 28, 256);
+  for (bool padding : {false, true}) {
+    for (std::size_t suffix : {0u, 12u, 240u}) {
+      const auto file = make_v2(png, 32, padding, suffix);
+      WXDT_CHECK(decode_dat_image(file).probe.state == "key_missing");
+      WXDT_CHECK(decode_dat_image(file, profile, &wrong).probe.state == "key_missing");
+      auto ok = decode_dat_image(file, profile, &key);
+      WXDT_CHECK(ok.probe.state == "available" && ok.bytes == png && !ok.probe.needs_xor);
+      ImageKey no_tail = key;
+      no_tail.has_xor = false;
+      auto locked = decode_dat_image(file, profile, &no_tail);
+      if (suffix) WXDT_CHECK(locked.bytes.empty() && locked.probe.state == "key_missing");
+      else WXDT_CHECK(locked.bytes == png);
+    }
+  }
+  auto file = make_v2(make_synthetic_jpeg(), 19, true, 8);
+  WXDT_CHECK(decode_dat_image(file, profile, &key).bytes == make_synthetic_jpeg());
+  ImageKey wrong_tail = key;
+  wrong_tail.xor_byte ^= 1;
+  WXDT_CHECK(decode_dat_image(file, profile, &wrong_tail).probe.state == "key_missing");
+  write_le32(file.data() + 10, UINT32_MAX);
+  WXDT_CHECK(decode_dat_image(file, profile, &key).probe.state == "decode_failed");
+  write_le32(file.data() + 6, UINT32_MAX);
+  WXDT_CHECK(decode_dat_image(file).probe.state == "key_missing");
+  WXDT_CHECK(decode_dat_image(file, profile, &key).bytes.empty());
+}
+
+void test_image_key_env() {
+  TempDir temp("wxdt_env_");
+  const auto dir = temp.path() / "keys";
+  KeyStore keys(dir);
+  ScopedEnv wxkit("WXKIT_IMAGE_AES_KEY", image_hex), wxdt("WXDT_IMAGE_AES_KEY", "");
+  WXDT_CHECK(bytes_to_hex(checked(keys.resolve_image_key(account))->aes) == image_hex);
+  wxdt.set("priority12345678");
+  WXDT_CHECK(checked(keys.resolve_image_key(account))->aes.front() == 'p');
+  WXDT_CHECK(checked(keys.list_image_keys()).empty() && !fs::exists(dir));
+  checked(keys.import_image_key(image_secret, ""));
+  WXDT_CHECK(checked(keys.resolve_image_key(account))->aes.front() == 'T');
+  checked(keys.import_image_key("isolated12345678", "default"));
+  WXDT_CHECK(checked(keys.resolve_image_key("default"))->aes.front() == 'i');
+  checked(keys.import_image_key("account123456789", account));
+  WXDT_CHECK(checked(keys.resolve_image_key(account))->aes.front() == 'a');
+  WXDT_CHECK(checked(keys.resolve_image_key("other"))->aes.front() == 'T');
+}
+
+void test_v2_sync_and_consumers() {
+  ScopedEnv wxkit("WXKIT_IMAGE_AES_KEY", ""), wxdt("WXDT_IMAGE_AES_KEY", "");
+  Fixture f;
+  f.import_key();
+  const auto dir = f.root / account / "msg/attach";
+  const auto png = make_synthetic_png(137, 99, 128 * 1024);
+  const auto jpeg = make_synthetic_jpeg();
+  write_raw_file(dir / "photo.png", make_v2(png, 80 * 1024, true, 48 * 1024));
+  write_raw_file(dir / "only_t.dat", make_v2(jpeg, 16, false, 0));
+  f.publish(f.shard0, f.initial + f.insert +
+      "(10,411,3,411,0,NULL,NULL,0,'<img path=\"msg/attach/photo.png\"/>',NULL),"
+      "(11,412,3,412,0,NULL,NULL,0,'<img path=\"msg/attach/only.dat\"/>',NULL);", 3);
+  f.sync(true);
+  const auto uid = f.message(411).msg_uid;
+  const auto thumb_uid = f.message(412).msg_uid;
+  auto rows = [&](const std::string& msg) {
+    return checked(checked(Store::open_readonly(f.store_path)).list_message_media(account, msg));
+  };
+  auto locked = rows(uid);
+  WXDT_CHECK(locked.size() == 1 && locked.front().state == "key_missing");
+  const auto mid = locked.front().media_id;
+  const auto url = "/api/v1/media/" + mid;
+  WatchOptions options;
+  options.sync = {f.root, f.out, f.keys};
+  Watcher watcher(options);
+  std::atomic<bool> stopping{false};
+  auto get = [&]() { return route(watcher, "GET", url, {}, stopping); };
+  WXDT_CHECK(get().status == 409);
+  auto cli = [&](std::vector<std::string> args, int expected = 0) {
+    args.insert(args.end(), {"--keystore", path_to_utf8(f.keys), "--json"});
+    auto result = run_wxdt_cli(args, f.base / "capture");
+    WXDT_CHECK_MSG(result.exit_code == expected, result.output);
+    WXDT_CHECK(result.output.find(image_secret) == std::string::npos);
+    WXDT_CHECK(result.output.find(image_hex) == std::string::npos);
+  };
+  const auto key_file = f.base / "image_key.json";
+  const std::string key_json = R"({"aes":"TestImageKey1234","xor":"0xA7"})";
+  write_raw_file(key_file, {reinterpret_cast<const std::uint8_t*>(key_json.data()), key_json.size()});
+  cli({"media", "key", "import", "--from-file", path_to_utf8(key_file)});
+  // A mismatched account-specific key must not fall back to a matching default.
+  KeyStore keys(f.keys);
+  checked(keys.import_image_key("WrongKey12345678", account));
+  WXDT_CHECK(f.sync().media.updated == 0);
+  WXDT_CHECK(rows(uid).front().state == "key_missing");
+  cli({"media", "key", "remove", "--account", account});
+  auto cursor = checked(event_range(checked(Store::open_readonly(f.store_path)).db())).last;
+  WXDT_CHECK(f.sync().media.updated == 3);
+  auto photo = rows(uid).front();
+  WXDT_CHECK(photo.state == "available" && photo.width == 137 && photo.height == 99);
+  auto thumbs = rows(thumb_uid);
+  WXDT_CHECK(thumbs.size() == 2 && thumbs[0].state == "thumbnail_only" && thumbs[1].state == "available");
+  WXDT_CHECK(f.sync().media.updated == 0);
+  auto events = checked(read_events(checked(Store::open_readonly(f.store_path)).db(), cursor));
+  WXDT_CHECK(events.size() == 3);
+  for (const auto& event : events) {
+    WXDT_CHECK(event.type == "media.updated" && event.data.find(image_secret) == std::string::npos &&
+               event.data.find(image_hex) == std::string::npos);
+    const auto json = checked(parse_json(event.data));
+    const auto* payload = json.get("payload");
+    WXDT_CHECK(payload && payload->get("prev_state") && payload->get("state"));
+    const auto& before = payload->get("prev_state")->as_string();
+    const auto& after = payload->get("state")->as_string();
+    WXDT_CHECK((before == "key_missing" && after == "available") ||
+               (before == "missing" && after == "thumbnail_only"));
+  }
+  auto response = get();
+  WXDT_CHECK(response.status == 200 && Bytes(response.body.begin(), response.body.end()) == png);
+  auto range = route(watcher, "GET", url, {{"range", "bytes=81916-81924"}}, stopping);
+  WXDT_CHECK(range.status == 206 &&
+             Bytes(range.body.begin(), range.body.end()) == Bytes(png.begin() + 81916, png.begin() + 81925));
+  const auto out = f.base / "extracted.png";
+  auto extract = [&](int code) {
+    cli({"media", "extract", mid, "--store-dir", path_to_utf8(f.out), "--out", path_to_utf8(out),
+         "--force"}, code);
+  };
+  extract(0);
+  WXDT_CHECK(checked(read_shared_file_all(out)) == png);
+  auto html_path = f.base / "timeline.html";
+  cli({"export", "--format", "html", "--embed-media", "--store-dir", path_to_utf8(f.out),
+       "--out", path_to_utf8(html_path)});
+  const auto bytes = checked(read_shared_file_all(html_path));
+  const std::string html(bytes.begin(), bytes.end());
+  WXDT_CHECK(html.find("data:image/png;base64," + base64_encode(png)) != std::string::npos);
+  WXDT_CHECK(html.find("data:image/jpeg;base64," + base64_encode(jpeg)) != std::string::npos);
+  WXDT_CHECK(html.find(image_secret) == std::string::npos && html.find(image_hex) == std::string::npos);
+  WXDT_CHECK(!fs::exists(f.out / "media_cache" / photo.content_hash));
+  cli({"media", "key", "remove", "--account", ":default"});
+  WXDT_CHECK(get().status == 409);
+  extract(3);
+  WXDT_CHECK(f.sync().media.updated == 3 && rows(uid).front().state == "key_missing");
+  WXDT_CHECK(f.sync().media.updated == 0);
+  wxkit.set(image_hex);
+  WXDT_CHECK(f.sync().media.updated == 2 && rows(thumb_uid).front().state == "thumbnail_only");
+  WXDT_CHECK(rows(uid).front().state == "key_missing");
+  wxdt.set("WrongKey12345678");
+  WXDT_CHECK(f.sync().media.updated == 2 && rows(thumb_uid).back().state == "key_missing");
+}
 
 // --- Suite 1: p5_dat (.dat XOR round-trip, plaintext, corrupt/truncated, V4 AES, unknown) ---
 
@@ -1298,6 +1562,10 @@ void test_rest_media_and_cli_export() {
 }  // namespace
 
 void register_p5_tests() {
+  register_test("image_keys", "v2_sync_events_rest_extract_html_remove", test_v2_sync_and_consumers);
+  register_test("image_keys", "cli_formats_validation_and_permissions", test_image_key_cli);
+  register_test("image_keys", "environment_and_account_priority", test_image_key_env);
+  register_test("image_keys", "v2_padding_xor_and_bounds", test_v2_decoder);
   register_test("p5_dat", "v1_fixed_key_padding_and_bounds", test_v1_images);
   register_test("p5_state", "v1_legacy_refresh_and_events", test_v1_legacy_refresh);
   register_test("p5_dat", "xor_roundtrip_corrupt_aes_unknown", test_dat_decoders);

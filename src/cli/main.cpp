@@ -6,6 +6,7 @@
 #include <set>
 #include "core/http_server.h"
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -16,6 +17,8 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <shellapi.h>
 #endif
@@ -40,19 +43,23 @@ using namespace wxdt;
 
 void print_usage(std::ostream& os) {
   os << "Usage:\n"
-     << "  wxdt serve --root PATH [--port N] [--bind ADDR] [--token-file PATH] [--account ID]... [--poll-ms N]\n"
-     << "  wxdt watch --root PATH [--account ID]... [--poll-ms N] [--debounce-ms N] [--reconcile-ms N]\n"
+     << "  wxdt serve --root PATH [--port N] [--bind ADDR] [--token-file PATH] [--account ID]... [--poll-ms N] [--keystore DIR]\n"
+     << "  wxdt watch --root PATH [--account ID]... [--poll-ms N] [--debounce-ms N] [--reconcile-ms N] [--keystore DIR]\n"
      << "  wxdt doctor [--probe] [--root PATH] [--out DIR] [--keystore DIR] [--json]\n"
      << "  wxdt sync --root PATH [--out DIR] [--full] [--keystore DIR] [--json]\n"
      << "  wxdt search <TEXT> [--sort relevance|time] [--limit N] [--cursor C] [filters] [--json]\n"
      << "  wxdt export --format ndjson|html|md|csv --out PATH [--search TEXT] [filters]\n"
-     << "              [--include-raw] [--bom] [--embed-media] [--max-embed-bytes N] [--force] [--json]\n"
+     << "              [--include-raw] [--bom] [--embed-media] [--max-embed-bytes N] [--keystore DIR] [--force] [--json]\n"
      << "  filters: [--account ID] [--conv ID] [--sender NAME] [--from TS] [--to TS]\n"
      << "           [--type TYPE] [--exclude-revoked] [--store-dir DIR]\n"
      << "  wxdt media list [--conv ID] [--state STATE] [--kind KIND] [--variant VARIANT]\n"
      << "                  [--account ID] [--limit N] [--store-dir DIR | --out DIR] [--json]\n"
      << "  wxdt media extract <MEDIA_ID> --out PATH [--force] [--format raw|ogg|wav]\n"
-     << "                     [--store-dir DIR] [--json]\n"
+     << "                     [--store-dir DIR] [--keystore DIR] [--json]\n"
+     << "  wxdt media key import (--from-file PATH | --stdin) [--account ID] [--keystore DIR] [--json]\n"
+     << "  wxdt media key list [--keystore DIR] [--json]\n"
+     << "  wxdt media key remove --account ID [--keystore DIR] [--json]\n"
+     << "    Supply wxkit image_key.json or 16 ASCII / 32 hex digits. Remove shared keys with --account :default.\n"
      << "  wxdt sessions [--limit N] [--account ID] [--out DIR] [--json]\n"
      << "  wxdt contacts [--search TEXT] [--account ID] [--out DIR] [--json]\n"
      << "  wxdt show <conv_id> [--limit N] [--before CURSOR] [--account ID] [--out DIR] [--json]\n"
@@ -324,6 +331,7 @@ int cmd_search_export(bool exporting, const std::vector<std::string>& args) {
         if (v != "time" && v != "relevance") return usage("Expected --sort relevance|time");
         q.by_time = v == "time";
       } else if (exporting && a == "--search") q.text = v;
+      else if (exporting && a == "--keystore") opt.keystore = utf8_to_path(v);
       else if (exporting && a == "--out") opt.out = utf8_to_path(v);
       else if (exporting && a == "--format") {
         if (v != "ndjson" && v != "html" && v != "md" && v != "csv")
@@ -1339,6 +1347,102 @@ int cmd_watch(bool serve, const std::vector<std::string>& args) {
   return 0;
 }
 
+int cmd_media_key(const std::vector<std::string>& args, bool json) {
+  auto usage = [&](const char* message) {
+    return emit_error({ErrorLayer::Usage, ErrorCode::InvalidArgument, message}, json);
+  };
+  if (args.size() < 2) return usage("Expected media key import, list or remove");
+  const auto& action = args[1];
+  if (action == "--help" || action == "-h") {
+    print_usage(std::cout);
+    return 0;
+  }
+  if (action != "import" && action != "list" && action != "remove")
+    return usage("Expected media key import, list or remove");
+  auto dir = default_config_dir();
+  std::filesystem::path file;
+  std::string account;
+  std::set<std::string> seen;
+  for (std::size_t i = 2; i < args.size(); ++i) {
+    const auto& arg = args[i];
+    if (!seen.insert(arg).second) return usage("Duplicate media key option");
+    if (arg == "--json" || (arg == "--stdin" && action == "import")) continue;
+    if (arg == "--keystore" || (arg == "--account" && action != "list") ||
+        (arg == "--from-file" && action == "import")) {
+      if (++i == args.size() || args[i].empty() || args[i].rfind("--", 0) == 0)
+        return usage("Missing media key option value");
+      if (arg == "--keystore") dir = utf8_to_path(args[i]);
+      else if (arg == "--account") account = args[i];
+      else file = utf8_to_path(args[i]);
+    } else if (action == "import" || is_forbidden_secret_flag(arg)) {
+      return emit_error({ErrorLayer::Usage, ErrorCode::ForbiddenCliSecret,
+                         "Command-line keys are forbidden. Use --from-file or --stdin"}, json);
+    } else {
+      return usage("Unexpected media key argument");
+    }
+  }
+
+  KeyStore keys(dir);
+  auto summary = [&](const ImageKeySummary& s) {
+    JsonValue row = JsonValue::make_object();
+    row.set("account", JsonValue::make_string(s.account));
+    row.set("has_aes", JsonValue::make_bool(true));
+    row.set("has_xor", JsonValue::make_bool(s.has_xor));
+    row.set("imported_at", JsonValue::make_string(s.imported_at));
+    if (!json) {
+      std::cout << s.account << "\taes=yes\txor=" << (s.has_xor ? "yes" : "no")
+                << "\t" << s.imported_at << "\n";
+    }
+    return row;
+  };
+  if (action == "list") {
+    auto entries = keys.list_image_keys();
+    if (!entries) return emit_error(entries.error(), json);
+    JsonValue rows = JsonValue::make_array();
+    for (const auto& entry : entries.value()) rows.push(summary(entry));
+    if (json) std::cout << serialize_json(rows, true);
+    else if (entries.value().empty()) std::cout << "No image keys\n";
+    return 0;
+  }
+  if (action == "remove") {
+    if (account.empty()) return usage("media key remove requires --account ID");
+    auto removed = keys.remove_image_key(account);
+    if (!removed) return emit_error(removed.error(), json);
+    if (json) std::cout << "{\"removed\":true}\n";
+    else std::cout << "Image key removed\n";
+    return 0;
+  }
+  const bool use_stdin = seen.count("--stdin") != 0;
+  if (use_stdin == !file.empty())
+    return usage("Specify exactly one of --from-file PATH or --stdin");
+  auto read_key = [&]() -> Result<ImageKeySummary> {
+    if (!file.empty()) {
+      auto input = read_shared_file_prefix(file, kMaxImageKeyInput + 1);
+      if (!input) return Error{ErrorLayer::Platform, input.error().code, "Cannot read --from-file"};
+      auto& bytes = input.value();
+      if (bytes.empty()) return Error{ErrorLayer::Usage, ErrorCode::InvalidArgument, "Missing aes"};
+      auto result = keys.import_image_key(
+          {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, account);
+      secure_zero(bytes.data(), bytes.size());
+      return result;
+    }
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
+    SecureBuffer raw(kMaxImageKeyInput + 1);
+    std::cin.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    if (std::cin.bad() || (std::cin.fail() && !std::cin.eof()))
+      return Error{ErrorLayer::Platform, ErrorCode::IoError, "Cannot read --stdin"};
+    return keys.import_image_key(raw.as_string_view().substr(
+        0, static_cast<std::size_t>(std::cin.gcount())), account);
+  };
+  auto imported = read_key();
+  if (!imported) return emit_error(imported.error(), json);
+  auto row = summary(imported.value());
+  if (json) std::cout << serialize_json(row, true);
+  return 0;
+}
+
 int cmd_media(const std::vector<std::string>& args) {
   const bool json = std::find(args.begin(), args.end(), "--json") != args.end();
   auto usage = [&](const char* msg) {
@@ -1350,6 +1454,7 @@ int cmd_media(const std::vector<std::string>& args) {
   }
 
   const std::string& sub = args[0];
+  if (sub == "key") return cmd_media_key(args, json);
   std::filesystem::path store_dir = default_cache_dir();
 
   if (sub == "list") {
@@ -1431,6 +1536,7 @@ int cmd_media(const std::vector<std::string>& args) {
   if (sub == "extract") {
     std::string media_id;
     std::filesystem::path out_path;
+    auto keystore = default_config_dir();
     std::string out_format = "raw";
     bool force = false;
 
@@ -1449,12 +1555,13 @@ int cmd_media(const std::vector<std::string>& args) {
       }
       if (a == "--force") {
         force = true;
-      } else if (a == "--out" || a == "--store-dir" || a == "--format") {
+      } else if (a == "--out" || a == "--store-dir" || a == "--keystore" || a == "--format") {
         if (++i >= args.size() || args[i].empty() || args[i].rfind("--", 0) == 0) {
           return usage("Missing option value");
         }
         const std::string& v = args[i];
         if (a == "--out") out_path = utf8_to_path(v);
+        else if (a == "--keystore") keystore = utf8_to_path(v);
         else if (a == "--store-dir") store_dir = utf8_to_path(v);
         else {
           if (v != "raw" && v != "ogg" && v != "wav") {
@@ -1536,7 +1643,7 @@ int cmd_media(const std::vector<std::string>& args) {
         (!voice_tc.has_value() && rec.kind != "image" && rec.kind != "sticker" &&
          rec.variant != "thumbnail");
     auto mat = materialize_media_for_read(
-        rec, acct_root, store_dir, voice_tc, allow_raw_unsupported);
+        rec, acct_root, store_dir, voice_tc, allow_raw_unsupported, nullptr, keystore);
     if (!mat) return emit_error(mat.error(), json);
 
     auto stage_res = private_staging_dir(out_parent);
@@ -1619,7 +1726,7 @@ int cmd_media(const std::vector<std::string>& args) {
     return 0;
   }
 
-  return usage("Unknown 'media' subcommand (expected list|extract)");
+  return usage("Unknown 'media' subcommand (expected key|list|extract)");
 }
 
 int run_cli(const std::vector<std::string>& argv_utf8) {

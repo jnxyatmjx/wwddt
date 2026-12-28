@@ -41,13 +41,13 @@ Error keystore_error(Error err) {
 
 // Only an absent directory or file means an uninitialized store. Check the
 // paths directly so a failed stat or a dangling link cannot look like an empty store.
-Result<bool> checked_storage_exists(const KeyStore& store) {
-  auto dir = verify_private_permissions(store.config_dir(), true);
+Result<bool> checked_storage_exists(const std::filesystem::path& path) {
+  auto dir = verify_private_permissions(path.parent_path(), true);
   if (!dir) {
     if (dir.error().code == ErrorCode::FileNotFound) return false;
     return keystore_error(dir.error());
   }
-  auto file = verify_private_permissions(store.storage_path(), false);
+  auto file = verify_private_permissions(path, false);
   if (!file) {
     if (file.error().code == ErrorCode::FileNotFound) return false;
     return keystore_error(file.error());
@@ -87,19 +87,19 @@ std::filesystem::path KeyStore::storage_path() const {
 }
 
 Result<void> KeyStore::check_permissions() const {
-  auto checked = checked_storage_exists(*this);
+  auto checked = checked_storage_exists(storage_path());
   if (!checked) return checked.error();
   return Result<void>::success();
 }
 
-Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
-  auto checked = checked_storage_exists(*this);
+Result<JsonValue> KeyStore::load_key_array(const std::filesystem::path& path) const {
+  auto checked = checked_storage_exists(path);
   if (!checked) return checked.error();
   if (!checked.value()) {
-    return std::vector<StoredEntry>{};
+    return JsonValue::make_array();
   }
 
-  auto raw_res = read_shared_file_all(storage_path(), nullptr);
+  auto raw_res = read_shared_file_all(path, nullptr);
   if (!raw_res.ok()) {
     return Error{ErrorLayer::KeyStore, raw_res.error().code, "Failed to read keystore file"};
   }
@@ -110,7 +110,7 @@ Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
   if (raw_bytes.size() <= sizeof(kDpapiMagic) ||
       std::memcmp(raw_bytes.data(), kDpapiMagic, sizeof(kDpapiMagic)) != 0) {
     return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted,
-                 "Invalid magic header in Windows DPAPI keys.bin"};
+                 "Invalid Windows DPAPI keystore header"};
   }
   auto unprot_res = dpapi_unprotect(
       Span<const std::uint8_t>(raw_bytes).subspan(sizeof(kDpapiMagic)));
@@ -125,7 +125,7 @@ Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
   }
 #endif
 
-  auto parsed_res = parse_json(json_buf.as_string_view());
+  auto parsed_res = parse_json(json_buf.as_string_view(), 0, /*strict_integers=*/true);
   json_buf.clear();
   if (!parsed_res.ok()) {
     return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted,
@@ -148,8 +148,54 @@ Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
                  "Keystore missing 'keys' array"};
   }
 
+  return *keys_v;
+}
+
+Result<void> KeyStore::save_key_array(const std::filesystem::path& path, JsonValue keys_arr) const {
+  auto dir_res = ensure_private_dir(config_dir_, false);
+  if (!dir_res.ok()) {
+    return keystore_error(dir_res.error());
+  }
+  auto perm_res = checked_storage_exists(path);
+  if (!perm_res.ok()) {
+    return perm_res.error();
+  }
+
+  JsonValue root = JsonValue::make_object();
+  root.set("version", JsonValue::make_int(1));
+
+  root.set("keys", std::move(keys_arr));
+
+  std::string serialized = serialize_json(root, true, /*preallocate=*/true);
+
+#ifdef _WIN32
+  auto prot_res = dpapi_protect(Span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()));
+  secure_zero_string(serialized);
+  if (!prot_res.ok()) {
+    return prot_res.error();
+  }
+  std::vector<std::uint8_t> file_bytes;
+  file_bytes.reserve(sizeof(kDpapiMagic) + prot_res.value().size());
+  file_bytes.insert(file_bytes.end(), kDpapiMagic, kDpapiMagic + sizeof(kDpapiMagic));
+  file_bytes.insert(file_bytes.end(), prot_res.value().begin(), prot_res.value().end());
+  auto write_res = write_private_file_atomic(path, file_bytes);
+#else
+  auto write_res = write_private_file_atomic(
+      path,
+      Span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()));
+  secure_zero_string(serialized);
+#endif
+  if (!write_res) return keystore_error(write_res.error());
+  return Result<void>::success();
+}
+
+Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
+  auto keys = load_key_array(storage_path());
+  if (!keys) return keys.error();
   std::vector<StoredEntry> entries;
-  for (const auto& item : keys_v->as_array()) {
+  for (const auto& item : keys.value().as_array()) {
     if (!item.is_object()) {
       return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted,
                    "Invalid key entry in keystore"};
@@ -215,18 +261,6 @@ Result<std::vector<KeyStore::StoredEntry>> KeyStore::load_entries() const {
 }
 
 Result<void> KeyStore::save_entries(const std::vector<StoredEntry>& entries) const {
-  auto dir_res = ensure_private_dir(config_dir_, false);
-  if (!dir_res.ok()) {
-    return keystore_error(dir_res.error());
-  }
-  auto perm_res = check_permissions();
-  if (!perm_res.ok()) {
-    return perm_res.error();
-  }
-
-  JsonValue root = JsonValue::make_object();
-  root.set("version", JsonValue::make_int(1));
-
   JsonValue keys_arr = JsonValue::make_array();
   for (const auto& entry : entries) {
     JsonValue obj = JsonValue::make_object();
@@ -250,31 +284,7 @@ Result<void> KeyStore::save_entries(const std::vector<StoredEntry>& entries) con
     obj.set("bindings", std::move(bindings_arr));
     keys_arr.push(std::move(obj));
   }
-  root.set("keys", std::move(keys_arr));
-
-  std::string serialized = serialize_json(root, true);
-
-#ifdef _WIN32
-  auto prot_res = dpapi_protect(Span<const std::uint8_t>(
-      reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()));
-  secure_zero_string(serialized);
-  if (!prot_res.ok()) {
-    return prot_res.error();
-  }
-  std::vector<std::uint8_t> file_bytes;
-  file_bytes.reserve(sizeof(kDpapiMagic) + prot_res.value().size());
-  file_bytes.insert(file_bytes.end(), kDpapiMagic, kDpapiMagic + sizeof(kDpapiMagic));
-  file_bytes.insert(file_bytes.end(), prot_res.value().begin(), prot_res.value().end());
-  auto write_res = write_private_file_atomic(storage_path(), file_bytes);
-#else
-  auto write_res = write_private_file_atomic(
-      storage_path(),
-      Span<const std::uint8_t>(
-          reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()));
-  secure_zero_string(serialized);
-#endif
-  if (!write_res) return keystore_error(write_res.error());
-  return Result<void>::success();
+  return save_key_array(storage_path(), std::move(keys_arr));
 }
 
 Result<std::string> KeyStore::upsert_bindings(

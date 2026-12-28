@@ -225,7 +225,7 @@ p,pre{white-space:pre-wrap;margin:.4em 0}
       }
 
       if (embed_target != nullptr) {
-        // A V1 container can shrink by its 15-byte header and up to 16 bytes
+        // A V1/V2 container can shrink by its 15-byte header and up to 16 bytes
         // of padding. Enforce the exact decoded limit after materialization.
         constexpr std::uint64_t max_overhead = 15 + 16;
         if (embed_target->size > 0 &&
@@ -240,7 +240,8 @@ p,pre{white-space:pre-wrap;margin:.4em 0}
         auto root_it = account_roots_.find(m.account_id);
         if (root_it != account_roots_.end() && !root_it->second.empty()) {
           auto mat = materialize_media_for_read(
-              *embed_target, root_it->second, store_.path().parent_path());
+              *embed_target, root_it->second, store_.path().parent_path(),
+              std::nullopt, false, nullptr, opt.keystore);
           if (mat.ok() && is_safe_embed_image_mime(mat.value().mime)) {
             if (mat.value().total_size > opt.max_embed_bytes) {
               const std::string note = "embed_skipped:size_limit(" +

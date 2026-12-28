@@ -223,6 +223,7 @@ Response media_state_error(
 Response handle_media_route(
     const Store& store,
     const std::filesystem::path& cache_dir,
+    const std::filesystem::path& keystore,
     std::string_view method,
     std::string_view media_id,
     const Params& p,
@@ -268,7 +269,7 @@ Response handle_media_route(
   std::string fail_state;
   auto mat_res = materialize_media_for_read(
       rec, utf8_to_path(acct_opt->root_path), cache_dir, transcode,
-      /*allow_raw_unsupported=*/false, &fail_state);
+      /*allow_raw_unsupported=*/false, &fail_state, keystore);
   if (!mat_res.ok()) {
     const std::string st = fail_state.empty() ? rec.state : fail_state;
     const int code = (st == "missing" || st == "thumbnail_only") ? 404 : 409;
@@ -392,7 +393,8 @@ Response dispatch(Watcher& watcher,
     const auto seg = path.substr(media_prefix.size());
     if (seg.find('/') != seg.npos) return http_error(404);
     return handle_media_route(
-        store, watcher.path().parent_path(), method, decode(seg, false), p, req_headers);
+        store, watcher.path().parent_path(), watcher.keystore(), method,
+        decode(seg, false), p, req_headers);
   }
   auto obj = J::make_object(), rows = J::make_array();
   auto limit = p.limit();

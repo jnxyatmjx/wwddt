@@ -11,6 +11,8 @@
 #include "core/discovery.h"
 #include "core/error.h"
 #include "core/kdf.h"
+#include "core/image_key.h"
+#include "core/json_min.h"
 #include "core/key_provider.h"
 #include "core/platform.h"
 
@@ -117,7 +119,17 @@ class KeyStore {
   // Removes a key entry by key_id.
   Result<void> remove(std::string_view key_id);
 
+  Result<ImageKeySummary> import_image_key(std::string_view input, std::string_view account);
+  Result<std::vector<ImageKeySummary>> list_image_keys() const;
+  Result<void> remove_image_key(std::string_view account);
+  Result<std::optional<ImageKey>> resolve_image_key(std::string_view account) const;
+
  private:
+  Result<JsonValue> load_key_array(const std::filesystem::path& path) const;
+  Result<void> save_key_array(const std::filesystem::path& path, JsonValue keys) const;
+  std::filesystem::path image_storage_path() const;
+  Result<JsonValue> load_image_keys() const;
+
   struct SaltBinding {
     std::string salt_hex;
     std::array<std::uint8_t, CipherParams::kKeySize> derived_enc_key{};
