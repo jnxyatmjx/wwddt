@@ -32,7 +32,15 @@ struct ImportedKeySummary {
   std::vector<std::string> matched_dbs;
 };
 
+struct WxkitResult {
+  std::string relative_path;
+  std::string mode;
+  std::string status;
+  std::string reason;
+};
+
 struct ImportReport {
+  std::vector<WxkitResult> results;
   std::vector<ImportedKeySummary> imported_keys;
   std::vector<std::string> matched_dbs;
   std::vector<std::string> unmatched_dbs;
@@ -90,6 +98,10 @@ class KeyStore {
       const std::vector<KeyMaterial>& materials,
       const std::vector<SourceDb>& target_dbs);
 
+  // Only a null source list disables verification. An empty list means no DB matched.
+  Result<ImportReport> import_wxkit(
+      const WxkitExport& batch, const std::vector<SourceDb>* sources);
+
   // Resolves DerivedKey (enc_key + 2-round derived mac_key) for a 16-byte DB salt.
   Result<DerivedKey> resolve(
       const std::array<std::uint8_t, CipherParams::kSaltSize>& salt,
@@ -146,6 +158,10 @@ class KeyStore {
     std::string source = "imported";
     std::vector<SaltBinding> bindings;
   };
+
+  static Result<std::string> upsert_bindings(
+      std::vector<StoredEntry>& entries, const std::string& kind,
+      KeyForm form, std::vector<SaltBinding>& bindings);
 
   Result<std::vector<StoredEntry>> load_entries() const;
   Result<void> save_entries(const std::vector<StoredEntry>& entries) const;

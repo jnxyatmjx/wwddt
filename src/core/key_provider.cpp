@@ -1,6 +1,6 @@
 #include "core/key_provider.h"
 
-#include <cctype>
+#include <algorithm>
 
 #include "core/json_min.h"
 
@@ -14,6 +14,62 @@ bool is_hex_string(std::string_view sv) noexcept {
     if (hex_nibble(c) < 0) return false;
   }
   return true;
+}
+
+constexpr std::size_t kMaxInputBytes = 4 * 1024 * 1024;
+constexpr std::size_t kMaxEntries = 1024;
+
+bool valid_relative_path(std::string_view path) {
+  if (path.empty() || path.find(':') != std::string_view::npos) return false;
+  for (unsigned char c : path) {
+    if (c < 0x20 || c == 0x7f) return false;
+  }
+  for (;;) {
+    const auto slash = path.find('/');
+    const auto part = path.substr(0, slash);
+    if (part.empty() || part == "." || part == "..") return false;
+    if (slash == std::string_view::npos) return true;
+    path.remove_prefix(slash + 1);
+  }
+}
+
+std::string_view string_field(const JsonValue& node, std::string_view name) {
+  const auto* v = node.get(name);
+  return v && v->is_string() ? std::string_view(v->as_string()) : std::string_view{};
+}
+
+Result<KeyInput> parse_wxkit(const JsonValue& root, const JsonValue& keys) {
+  if (keys.as_object().empty()) {
+    return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput, "Empty wxkit keys object"};
+  }
+  WxkitExport batch;
+  batch.wxid = string_field(root, "wxid");
+  for (const auto& [path, node] : keys.as_object()) {
+    auto& item = batch.keys.emplace_back();
+    item.relative_path = path;
+    std::replace(item.relative_path.begin(), item.relative_path.end(), '\\', '/');
+    KeyForm form;
+    if (parse_key_form(string_field(node, "mode"), form)) item.form = form;
+    const auto key = string_field(node, "key_hex");
+    const auto salt = string_field(node, "salt_hex");
+    std::vector<std::uint8_t> decoded;
+    if (!valid_relative_path(item.relative_path)) {
+      item.relative_path = "<invalid>";
+      item.error = "Invalid relative path";
+    } else if (!item.form) {
+      item.error = "Invalid mode";
+    } else if (key.size() != 2 * CipherParams::kKeySize || !is_hex_string(key)) {
+      item.error = "Expected 64 hex digits for key";
+    } else if (salt.size() != 2 * item.salt.size() || !hex_to_bytes(salt, decoded)) {
+      item.error = "Expected 32 hex digits for salt";
+    } else {
+      std::copy(decoded.begin(), decoded.end(), item.salt.begin());
+      hex_to_bytes(key, decoded);
+      item.secret = SecureBuffer(decoded.data(), decoded.size());
+      secure_zero(decoded.data(), decoded.size());
+    }
+  }
+  return KeyInput{std::move(batch)};
 }
 
 std::string_view trim_ws(std::string_view sv) noexcept {
@@ -39,6 +95,9 @@ bool ends_with_ci_db(std::string_view s) noexcept {
 Result<void> append_from_json_node(
     const JsonValue& node,
     std::vector<KeyMaterial>& out) {
+  if (out.size() >= kMaxEntries) {
+    return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput, "More than 1024 keys"};
+  }
   if (node.is_string()) {
     const std::string& s = node.as_string();
     if (!s.empty()) {
@@ -88,6 +147,9 @@ Result<void> append_from_json_node(
     // Map format: { "<32-hex-salt or db_path>": "<secret>", ... }
     for (const auto& [k, v] : node.as_object()) {
       if (v.is_string() && !v.as_string().empty()) {
+        if (out.size() >= kMaxEntries) {
+          return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput, "More than 1024 keys"};
+        }
         KeyMaterial km;
         km.secret.assign_from(v.as_string());
         if (k.size() == 32 && is_hex_string(k)) {
@@ -131,7 +193,10 @@ ImportProvider ImportProvider::from_stream(std::istream& stream) {
   return p;
 }
 
-Result<std::vector<KeyMaterial>> ImportProvider::parse_text(std::string_view content) {
+Result<KeyInput> ImportProvider::parse_text(std::string_view content) {
+  if (content.size() > kMaxInputBytes) {
+    return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput, "Key input exceeds 4 MiB"};
+  }
   // Strip optional UTF-8 BOM.
   if (content.size() >= 3 &&
       static_cast<unsigned char>(content[0]) == 0xefu &&
@@ -148,10 +213,14 @@ Result<std::vector<KeyMaterial>> ImportProvider::parse_text(std::string_view con
 
   std::vector<KeyMaterial> out;
   if (trimmed.front() == '{' || trimmed.front() == '[') {
-    auto json_res = parse_json(trimmed);
+    auto json_res = parse_json(trimmed, kMaxEntries);
     if (!json_res.ok()) {
       return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput,
-                   "Failed to parse JSON key file: " + json_res.error().message};
+                   "Invalid JSON key input or more than 1024 entries"};
+    }
+    const auto* keys = json_res.value().get("keys");
+    if (keys && keys->is_object()) {
+      return parse_wxkit(json_res.value(), *keys);
     }
     auto app_res = append_from_json_node(json_res.value(), out);
     if (!app_res.ok()) {
@@ -174,6 +243,9 @@ Result<std::vector<KeyMaterial>> ImportProvider::parse_text(std::string_view con
         continue;
       }
 
+      if (out.size() >= kMaxEntries) {
+        return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput, "More than 1024 keys"};
+      }
       // Check structured "32-hex-salt:secret" or "path.db:64-hex-key" (or '=').
       const std::size_t sep = line.find_first_of(":=");
       if (sep != std::string_view::npos && sep > 0 && sep + 1 < line.size()) {
@@ -206,12 +278,12 @@ Result<std::vector<KeyMaterial>> ImportProvider::parse_text(std::string_view con
     return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput,
                  "No usable key material found in input"};
   }
-  return out;
+  return KeyInput{std::move(out)};
 }
 
-Result<std::vector<KeyMaterial>> ImportProvider::acquire() {
+Result<KeyInput> ImportProvider::acquire() {
   if (mode_ == Mode::File) {
-    auto bytes_res = read_shared_file_all(file_path_, nullptr);
+    auto bytes_res = read_shared_file_prefix(file_path_, kMaxInputBytes + 1, nullptr);
     if (!bytes_res.ok()) {
       return bytes_res.error();
     }
@@ -228,11 +300,12 @@ Result<std::vector<KeyMaterial>> ImportProvider::acquire() {
     return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput,
                  "Null input stream for ImportProvider"};
   }
-  std::string raw((std::istreambuf_iterator<char>(*stream_)),
-                  std::istreambuf_iterator<char>());
-  auto parsed = parse_text(raw);
-  secure_zero_string(raw);
-  return parsed;
+  SecureBuffer raw(kMaxInputBytes + 1);
+  stream_->read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+  if (stream_->bad() || (stream_->fail() && !stream_->eof())) {
+    return Error{ErrorLayer::KeyStore, ErrorCode::InvalidKeyInput, "Failed to read key input"};
+  }
+  return parse_text(raw.as_string_view().substr(0, static_cast<std::size_t>(stream_->gcount())));
 }
 
 void KeyProviderRegistry::register_provider(std::unique_ptr<KeyProvider> provider) {

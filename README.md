@@ -28,6 +28,23 @@
 
 ---
 
+## Import keys
+
+Use `--from-file PATH` or pipe the file into `--stdin`. Both accept up to 4 MiB and 1024 entries. Keep key files private and never put a key on the command line.
+
+- **Single key**. A text file containing a 64-digit hex key uses the existing automatic form detection and Page 1 HMAC check. Use `--root` to select the source, or let wxdt discover it.
+- **wxkit**. Import `%LOCALAPPDATA%\wxkit\accounts\<wxid>\keys.json` directly. A top-level `keys` object selects this format. Each member name is a path relative to `db_storage`. Each entry needs a 64-digit `key_hex`, a 32-digit `salt_hex` and a case-sensitive `mode`. wxdt decodes the key into 32 bytes and uses those bytes as the PBKDF2 input for `passphrase` or the encryption key for `raw`.
+
+In Windows Command Prompt, replace `<wxid>` with the account directory name and adjust the source path.
+
+```bat
+wxdt key import --from-file "%LOCALAPPDATA%\wxkit\accounts\<wxid>\keys.json" --root "%USERPROFILE%\Documents\xwechat_files" --json
+```
+
+With `--root`, wxdt uses the export's `wxid` under `xwechat_files` or the account directory you select directly. It checks the salt and Page 1 HMAC for each listed database, including duplicates. A missing database, invalid field or failed check affects only that entry. Without `--root`, wxdt imports valid wxkit entries as `unverified` without opening any databases. Run `wxdt key verify --root PATH` later to check them.
+
+The wxkit `--json` report counts newly stored salt bindings in `imported`, errors in `failed` and identical bindings in `skipped`. A conflicting key for an existing salt fails without replacing the stored key. Multiple salts for one passphrase in the export share a key ID. The `results` array gives each entry's `rel_path`, `mode`, `status` and `reason`. Exit code 0 includes repeat imports with no errors, 5 means some entries failed and 3 means all failed or the input was invalid.
+
 ## Local sync and queries
 
 Import your own key through the existing file or stdin flow. The commands below use the same cache directory. Replace the paths and conversation ID with local values.

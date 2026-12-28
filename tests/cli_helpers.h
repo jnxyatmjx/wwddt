@@ -45,7 +45,8 @@ inline std::string shell_quote(const std::string& arg) {
 
 inline CmdResult run_wxdt_cli(
     const std::vector<std::string>& args,
-    const std::filesystem::path& capture_file) {
+    const std::filesystem::path& capture_file,
+    const std::filesystem::path& stdin_file = {}) {
   std::string cmd;
 #ifdef _WIN32
   cmd.push_back('"');
@@ -54,6 +55,10 @@ inline CmdResult run_wxdt_cli(
   for (const auto& a : args) {
     cmd.push_back(' ');
     cmd.append(shell_quote(a));
+  }
+  if (!stdin_file.empty()) {
+    cmd.append(" < ");
+    cmd.append(shell_quote(path_to_utf8(stdin_file)));
   }
   cmd.append(" > ");
   cmd.append(shell_quote(path_to_utf8(capture_file)));

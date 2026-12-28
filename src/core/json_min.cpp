@@ -9,7 +9,7 @@ namespace {
 
 class JsonParser {
  public:
-  explicit JsonParser(std::string_view src) : src_(src) {}
+  JsonParser(std::string_view src, std::size_t max_items) : src_(src), max_items_(max_items) {}
 
   Result<JsonValue> parse_root() {
     skip_ws();
@@ -244,6 +244,9 @@ class JsonParser {
       return arr;
     }
     while (pos_ < src_.size()) {
+      if (max_items_ && arr.as_array().size() >= max_items_) {
+        return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted, "JSON array too large"};
+      }
       auto elem = parse_value(depth);
       if (!elem.ok()) return elem.error();
       arr.push(std::move(elem.value()));
@@ -269,7 +272,11 @@ class JsonParser {
       ++pos_;
       return obj;
     }
+    std::size_t members = 0;
     while (pos_ < src_.size()) {
+      if (max_items_ && ++members > max_items_) {
+        return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted, "JSON object too large"};
+      }
       skip_ws();
       if (pos_ >= src_.size() || src_[pos_] != '"') {
         return Error{ErrorLayer::KeyStore, ErrorCode::StoreCorrupted,
@@ -301,6 +308,7 @@ class JsonParser {
   }
 
   std::string_view src_;
+  std::size_t max_items_;
   std::size_t pos_ = 0;
 };
 
@@ -410,7 +418,7 @@ std::string json_escape_string(std::string_view s) {
   return out;
 }
 
-Result<JsonValue> parse_json(std::string_view input) {
+Result<JsonValue> parse_json(std::string_view input, std::size_t max_items) {
   // Skip UTF-8 BOM if present.
   if (input.size() >= 3 &&
       static_cast<unsigned char>(input[0]) == 0xefu &&
@@ -418,7 +426,7 @@ Result<JsonValue> parse_json(std::string_view input) {
       static_cast<unsigned char>(input[2]) == 0xbfu) {
     input.remove_prefix(3);
   }
-  JsonParser parser(input);
+  JsonParser parser(input, max_items);
   return parser.parse_root();
 }
 

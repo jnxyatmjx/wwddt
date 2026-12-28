@@ -622,6 +622,71 @@ int cmd_doctor(const std::vector<std::string>& args) {
   return static_cast<int>(final_code);
 }
 
+// Resolve only discovered paths. Never open a path supplied by the key file directly.
+std::vector<SourceDb> wxkit_sources(const std::filesystem::path& root, std::string_view wxid) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(root / "db_storage", ec)) {
+    return Discovery::list_sources(root);
+  }
+  if (root.filename() == "db_storage") return Discovery::list_sources(root.parent_path());
+  if (!wxid.empty()) {
+    for (const auto& base : {root, root / "xwechat_files"}) {
+      for (std::filesystem::directory_iterator it(base, ec), end; !ec && it != end;
+           it.increment(ec)) {
+        if (path_to_utf8(it->path().filename()) == wxid) {
+          return Discovery::list_sources(it->path());
+        }
+      }
+    }
+    return {};
+  }
+  DiscoveryOptions options;
+  options.explicit_root = root;
+  auto accounts = Discovery::discover(options);
+  if (!accounts || accounts.value().size() != 1) return {};
+  return std::move(accounts.value().front().db_files);
+}
+
+int import_wxkit(KeyStore& store, const WxkitExport& batch,
+                 const std::filesystem::path& root, bool json) {
+  std::vector<SourceDb> sources;
+  if (!root.empty()) sources = wxkit_sources(root, batch.wxid);
+  auto report = store.import_wxkit(batch, root.empty() ? nullptr : &sources);
+  if (!report) return emit_error(report.error(), json);
+
+  std::int64_t imported = 0, failed = 0, skipped = 0;
+  JsonValue results = JsonValue::make_array();
+  for (const auto& item : report.value().results) {
+    if (item.status == "failed") ++failed;
+    else if (item.status == "skipped") ++skipped;
+    else ++imported;
+
+    if (json) {
+      JsonValue row = JsonValue::make_object();
+      row.set("rel_path", JsonValue::make_string(item.relative_path));
+      row.set("mode", JsonValue::make_string(item.mode));
+      row.set("status", JsonValue::make_string(item.status));
+      row.set("reason", JsonValue::make_string(item.reason));
+      results.push(std::move(row));
+    } else {
+      std::cout << item.relative_path << " mode=" << item.mode << " " << item.status
+                << " (" << item.reason << ")\n";
+    }
+  }
+  if (json) {
+    JsonValue out = JsonValue::make_object();
+    out.set("imported", JsonValue::make_int(imported));
+    out.set("failed", JsonValue::make_int(failed));
+    out.set("skipped", JsonValue::make_int(skipped));
+    out.set("results", std::move(results));
+    std::cout << serialize_json(out, true);
+  } else {
+    std::cout << "imported=" << imported << " failed=" << failed << " skipped=" << skipped << "\n";
+  }
+  if (!failed) return 0;
+  return static_cast<int>(imported || skipped ? ExitCode::Degraded : ExitCode::KeyError);
+}
+
 int cmd_key(const std::vector<std::string>& args) {
   if (args.empty() || args[0] == "--help" || args[0] == "-h") {
     print_usage(std::cout);
@@ -657,7 +722,7 @@ int cmd_key(const std::vector<std::string>& args) {
       }
       from_file_path = utf8_to_path(args[++i]);
     } else if (a == "--root") {
-      if (i + 1 >= args.size()) {
+      if (i + 1 >= args.size() || args[i + 1].empty()) {
         return emit_error(
             Error{ErrorLayer::Usage, ErrorCode::InvalidArgument, "--root requires a PATH"},
             json_out);
@@ -707,6 +772,15 @@ int cmd_key(const std::vector<std::string>& args) {
       }
     }
 
+    ImportProvider provider = use_stdin
+                                  ? ImportProvider::from_stream(std::cin)
+                                  : ImportProvider::from_file(from_file_path);
+    auto input = provider.acquire();
+    if (!input) return emit_error(input.error(), json_out);
+    if (const auto* batch = std::get_if<WxkitExport>(&input.value())) {
+      return import_wxkit(ks, *batch, root_path, json_out);
+    }
+
     DiscoveryOptions disc_opts;
     disc_opts.explicit_root = root_path;
     auto disc_res = Discovery::discover(disc_opts);
@@ -721,10 +795,7 @@ int cmd_key(const std::vector<std::string>& args) {
       }
     }
 
-    ImportProvider provider = use_stdin
-                                  ? ImportProvider::from_stream(std::cin)
-                                  : ImportProvider::from_file(from_file_path);
-    auto imp_res = ks.import_from_provider(provider, all_dbs);
+    auto imp_res = ks.import_materials(std::get<std::vector<KeyMaterial>>(input.value()), all_dbs);
     if (!imp_res.ok()) {
       return emit_error(imp_res.error(), json_out);
     }

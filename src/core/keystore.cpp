@@ -271,6 +271,212 @@ Result<void> KeyStore::save_entries(const std::vector<StoredEntry>& entries) con
 #endif
 }
 
+Result<std::string> KeyStore::upsert_bindings(
+    std::vector<StoredEntry>& entries, const std::string& kind,
+    KeyForm form, std::vector<SaltBinding>& new_bindings) {
+  // Check if an existing entry of the same form already holds any identical (salt, enc_key).
+  StoredEntry* target_entry = nullptr;
+  for (auto& existing : entries) {
+    if (existing.form != form || existing.kind != kind) continue;
+    for (const auto& eb : existing.bindings) {
+      for (const auto& nb : new_bindings) {
+        if (eb.salt_hex == nb.salt_hex &&
+            CRYPTO_memcmp(eb.derived_enc_key.data(),
+                          nb.derived_enc_key.data(),
+                          CipherParams::kKeySize) == 0) {
+          target_entry = &existing;
+          break;
+        }
+      }
+      if (target_entry != nullptr) break;
+    }
+    if (target_entry != nullptr) break;
+  }
+
+  if (target_entry == nullptr) {
+    auto id_res = generate_random_key_id();
+    if (!id_res.ok()) {
+      return id_res.error();
+    }
+    StoredEntry fresh;
+    fresh.key_id = std::move(id_res.value());
+    fresh.kind = kind.empty() ? "db" : kind;
+    fresh.form = form;
+    fresh.created_at = current_utc_iso8601();
+    fresh.source = "imported";
+    fresh.bindings = std::move(new_bindings);
+    entries.push_back(std::move(fresh));
+    target_entry = &entries.back();
+  } else {
+    for (auto& nb : new_bindings) {
+      auto it = std::find_if(
+          target_entry->bindings.begin(), target_entry->bindings.end(),
+          [&](const SaltBinding& b) { return b.salt_hex == nb.salt_hex; });
+      if (it == target_entry->bindings.end()) {
+        target_entry->bindings.push_back(std::move(nb));
+      } else {
+        it->derived_enc_key = nb.derived_enc_key;
+      }
+    }
+  }
+
+  return target_entry->key_id;
+}
+
+namespace {
+
+std::string report_path(std::string_view path) {
+  // Object names are untrusted too. Never echo a hex key or salt embedded in a path.
+  std::size_t digits = 0;
+  for (char c : path) {
+    digits = hex_nibble(c) < 0 ? 0 : digits + 1;
+    if (digits >= 32) return "<redacted>";
+  }
+  return std::string(path);
+}
+
+bool same_wxkit_key(const WxkitKey& a, const WxkitKey& b) {
+  return a.form == b.form &&
+         CRYPTO_memcmp(a.secret.data(), b.secret.data(), CipherParams::kKeySize) == 0;
+}
+
+Result<DerivedKey> derive_wxkit_key(const WxkitKey& item) {
+  if (*item.form == KeyForm::Passphrase) {
+    return derive_key_from_passphrase(item.secret.span(), item.salt);
+  }
+  std::array<std::uint8_t, CipherParams::kKeySize> raw{};
+  std::memcpy(raw.data(), item.secret.data(), raw.size());
+  auto result = derive_key_from_raw(raw, item.salt);
+  secure_zero(raw.data(), raw.size());
+  return result;
+}
+
+}  // namespace
+
+Result<ImportReport> KeyStore::import_wxkit(
+    const WxkitExport& batch, const std::vector<SourceDb>* sources) {
+  auto loaded = load_entries();
+  if (!loaded) return loaded.error();
+  auto& entries = loaded.value();
+
+  struct Group {
+    const WxkitKey* key;
+    std::vector<SaltBinding> bindings;
+    std::vector<std::string> paths;
+  };
+  std::vector<Group> groups;
+  struct Accepted {
+    const WxkitKey* key;
+    DerivedKey derived;
+  };
+  std::map<std::string, Accepted> accepted;
+  ImportReport report;
+  for (const auto& item : batch.keys) {
+    auto& result = report.results.emplace_back();
+    result.relative_path = report_path(item.relative_path);
+    result.mode = item.form ? key_form_name(*item.form) : "unknown";
+    result.status = "failed";
+    if (!item.error.empty() || !item.form || item.secret.size() != CipherParams::kKeySize) {
+      result.reason = item.error.empty() ? "Invalid key entry" : item.error;
+      continue;
+    }
+
+    std::vector<std::uint8_t> page;
+    if (sources) {
+      const auto db = std::find_if(sources->begin(), sources->end(),
+          [&](const SourceDb& s) { return s.relative_path == item.relative_path; });
+      if (db == sources->end()) {
+        result.reason = "Database not found under --root";
+        continue;
+      }
+      auto read = read_shared_file_prefix(db->path, CipherParams::kPageSize);
+      if (!read || read.value().size() != CipherParams::kPageSize) {
+        result.reason = "Cannot read full Page 1";
+        continue;
+      }
+      page = std::move(read.value());
+      auto salt = PageCodec::extract_salt(page);
+      if (!salt || salt.value() != item.salt) {
+        result.reason = "Page 1 salt mismatch";
+        continue;
+      }
+    }
+
+    const auto salt_hex = bytes_to_hex(item.salt);
+    const auto previous = accepted.find(salt_hex);
+    const bool duplicate = previous != accepted.end() && same_wxkit_key(*previous->second.key, item);
+    // Reuse the expensive derivation, but check each database independently.
+    auto derived = duplicate ? Result<DerivedKey>(previous->second.derived) : derive_wxkit_key(item);
+    if (!derived) {
+      result.reason = "Key derivation failed";
+      continue;
+    }
+    if (sources && !PageCodec::verify_page_hmac(1, page, derived.value())) {
+      result.reason = "Page 1 HMAC failed";
+      continue;
+    }
+    if (previous != accepted.end() && !duplicate) {
+      result.reason = "Conflicting keys for one salt";
+      continue;
+    }
+
+    bool stored = false;
+    if (!duplicate) {
+      // Never displace a stored key on the strength of an import file.
+      bool conflict = false;
+      for (const auto& entry : entries) {
+        for (const auto& b : entry.bindings) {
+          if (b.salt_hex != salt_hex) continue;
+          if (entry.form != *item.form ||
+              CRYPTO_memcmp(b.derived_enc_key.data(), derived.value().enc_key.data(),
+                            CipherParams::kKeySize) != 0) {
+            conflict = true;
+          }
+          stored = true;
+        }
+      }
+      if (conflict) {
+        result.reason = "Conflicting key already stored for this salt";
+        continue;
+      }
+      // Keep matching old bindings in the group so a later salt joins the same key ID.
+      auto group = std::find_if(groups.begin(), groups.end(), [&](const Group& g) {
+        return same_wxkit_key(*g.key, item);
+      });
+      if (group == groups.end()) {
+        groups.push_back(Group{&item, {}, {}});
+        group = groups.end() - 1;
+      }
+      auto& binding = group->bindings.emplace_back();
+      binding.salt_hex = salt_hex;
+      binding.derived_enc_key = derived.value().enc_key;
+      accepted.emplace(salt_hex, Accepted{&item, std::move(derived.value())});
+      if (!stored) group->paths.push_back(result.relative_path);
+    }
+    if (duplicate || stored) {
+      result.status = "skipped";
+      result.reason = sources ? "Duplicate binding, Page 1 HMAC verified"
+                              : "Duplicate binding, unverified";
+    } else {
+      result.status = sources ? "verified" : "unverified";
+      result.reason = sources ? "Page 1 HMAC verified" : "No --root supplied";
+    }
+  }
+
+  for (auto& group : groups) {
+    if (group.paths.empty()) continue;
+    auto id = upsert_bindings(entries, "db", *group.key->form, group.bindings);
+    if (!id) return id.error();
+    report.imported_keys.push_back(
+        {std::move(id.value()), *group.key->form, std::move(group.paths)});
+  }
+  if (!report.imported_keys.empty()) {
+    auto saved = save_entries(entries);
+    if (!saved) return saved.error();
+  }
+  return report;
+}
+
 Result<ImportReport> KeyStore::import_from_provider(
     KeyProvider& provider,
     const std::vector<SourceDb>& target_dbs) {
@@ -278,7 +484,10 @@ Result<ImportReport> KeyStore::import_from_provider(
   if (!mats_res.ok()) {
     return mats_res.error();
   }
-  return import_materials(mats_res.value(), target_dbs);
+  if (const auto* batch = std::get_if<WxkitExport>(&mats_res.value())) {
+    return import_wxkit(*batch, &target_dbs);
+  }
+  return import_materials(std::get<std::vector<KeyMaterial>>(mats_res.value()), target_dbs);
 }
 
 Result<ImportReport> KeyStore::import_materials(
@@ -333,7 +542,6 @@ Result<ImportReport> KeyStore::import_materials(
   }
 
   ImportReport report;
-  const std::string now_ts = current_utc_iso8601();
 
   for (const auto& mat : materials) {
     if (mat.secret.empty()) {
@@ -420,58 +628,15 @@ Result<ImportReport> KeyStore::import_materials(
       if (new_bindings.empty()) {
         return Result<void>::success();
       }
-      // Check if an existing entry of the same form already holds any identical (salt, enc_key).
-      StoredEntry* target_entry = nullptr;
-      for (auto& existing : entries) {
-        if (existing.form != form || existing.kind != mat.kind) continue;
-        for (const auto& eb : existing.bindings) {
-          for (const auto& nb : new_bindings) {
-            if (eb.salt_hex == nb.salt_hex &&
-                CRYPTO_memcmp(eb.derived_enc_key.data(),
-                              nb.derived_enc_key.data(),
-                              CipherParams::kKeySize) == 0) {
-              target_entry = &existing;
-              break;
-            }
-          }
-          if (target_entry != nullptr) break;
-        }
-        if (target_entry != nullptr) break;
-      }
-
-      if (target_entry == nullptr) {
-        auto id_res = generate_random_key_id();
-        if (!id_res.ok()) {
-          return id_res.error();
-        }
-        StoredEntry fresh;
-        fresh.key_id = std::move(id_res.value());
-        fresh.kind = mat.kind.empty() ? "db" : mat.kind;
-        fresh.form = form;
-        fresh.created_at = now_ts;
-        fresh.source = "imported";
-        fresh.bindings = std::move(new_bindings);
-        entries.push_back(std::move(fresh));
-        target_entry = &entries.back();
-      } else {
-        for (auto& nb : new_bindings) {
-          auto it = std::find_if(
-              target_entry->bindings.begin(), target_entry->bindings.end(),
-              [&](const SaltBinding& b) { return b.salt_hex == nb.salt_hex; });
-          if (it == target_entry->bindings.end()) {
-            target_entry->bindings.push_back(std::move(nb));
-          } else {
-            it->derived_enc_key = nb.derived_enc_key;
-          }
-        }
-      }
+      auto id = upsert_bindings(entries, mat.kind, form, new_bindings);
+      if (!id) return id.error();
 
       for (const auto& rel : dbs) {
         matched_set.insert(rel);
         unmatched_set.erase(rel);
       }
       ImportedKeySummary summary;
-      summary.key_id = target_entry->key_id;
+      summary.key_id = std::move(id.value());
       summary.form = form;
       summary.matched_dbs = dbs;
       report.imported_keys.push_back(std::move(summary));

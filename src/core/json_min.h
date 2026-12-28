@@ -152,7 +152,8 @@ class JsonValue {
   std::vector<ObjectMember> obj_val_;
 };
 
-Result<JsonValue> parse_json(std::string_view input);
+// An optional per-container limit bounds work before inserting object members.
+Result<JsonValue> parse_json(std::string_view input, std::size_t max_items = 0);
 std::string serialize_json(const JsonValue& value, bool pretty = false);
 std::string json_escape_string(std::string_view s);
 

@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #endif
 
+#include "cli_helpers.h"
 #include "core/discovery.h"
 #include "core/json_min.h"
 #include "core/kdf.h"
@@ -150,6 +151,225 @@ void test_import_discrimination_list_no_leak_verify_and_remove() {
   WXDT_CHECK_EQ(vr_after.value().missing_key_dbs, 1u);
 }
 
+JsonValue wxkit_item(std::string key, std::string salt, std::string mode = "raw") {
+  auto row = JsonValue::make_object();
+  row.set("key_hex", JsonValue::make_string(std::move(key)));
+  row.set("salt_hex", JsonValue::make_string(std::move(salt)));
+  row.set("mode", JsonValue::make_string(std::move(mode)));
+  row.set("verified_at", JsonValue::make_int(1234567890));
+  return row;
+}
+
+std::string wxkit_export(JsonValue keys) {
+  auto root = JsonValue::make_object();
+  root.set("version", JsonValue::make_int(1));
+  root.set("wxid", JsonValue::make_string("wxid_test"));
+  root.set("updated_at", JsonValue::make_int(1234567890));
+  root.set("keys", std::move(keys));
+  return "\xef\xbb\xbf \n" + serialize_json(root);
+}
+
+void write_input(const std::filesystem::path& path, const std::string& input) {
+  write_raw_file(path, {reinterpret_cast<const std::uint8_t*>(input.data()), input.size()});
+}
+
+JsonValue check_report(const CmdResult& cmd, int code, int imported, int failed, int skipped) {
+  WXDT_CHECK_EQ(cmd.exit_code, code);
+  auto parsed = parse_json(cmd.output);
+  WXDT_CHECK(parsed);
+  const auto& root = parsed.value();
+  WXDT_CHECK(root.get("imported") && root.get("imported")->as_int() == imported);
+  WXDT_CHECK(root.get("failed") && root.get("failed")->as_int() == failed);
+  WXDT_CHECK(root.get("skipped") && root.get("skipped")->as_int() == skipped);
+  const auto* rows = root.get("results");
+  WXDT_CHECK(rows && rows->is_array());
+  WXDT_CHECK_EQ(rows->as_array().size(), static_cast<std::size_t>(imported + failed + skipped));
+  for (const auto& row : rows->as_array()) {
+    for (const auto* field : {"rel_path", "mode", "status", "reason"}) {
+      WXDT_CHECK(row.get(field) && !row.get(field)->as_string().empty());
+    }
+  }
+  return *rows;
+}
+
+void test_wxkit_page_verification() {
+  TempDir tmp("wxdt_wxkit_");
+  const auto root = tmp.path() / "xwechat_files";
+  const auto storage = root / "wxid_test" / "db_storage";
+  const auto file = tmp.path() / "keys.json";
+  KeyStore store(tmp.path() / "store");
+  const auto pass = make_test_raw_key(0xf9u);  // Includes a NUL byte.
+  const auto raw = make_test_raw_key(0x13u);
+  const auto s1 = make_test_salt(0x11u), s2 = make_test_salt(0x22u);
+  const auto s3 = make_test_salt(0x33u), s4 = make_test_salt(0x44u);
+  auto dk1 = derive_key_from_passphrase(pass, s1);
+  auto dk2 = derive_key_from_passphrase(pass, s2);
+  auto dk3 = derive_key_from_raw(raw, s3);
+  auto dk4 = derive_key_from_raw(raw, s4);
+  WXDT_CHECK(dk1 && dk2 && dk3 && dk4);
+  const auto make_db = [&](const std::string& rel, const DerivedKey& key, const auto& salt) {
+    return write_encrypted_test_db(storage / rel, rel, SourceDbKind::Other, key, salt);
+  };
+  const auto db1 = make_db("message/message_0.db", dk1.value(), s1);
+  const auto db2 = make_db("message/message_1.db", dk2.value(), s2);
+  const auto db3 = make_db("contact/contact.db", dk3.value(), s3);
+  const auto copy = make_db("session/copy.db", dk3.value(), s3);
+  const auto bad = make_db("session/bad.db", dk4.value(), s4);
+  const auto corrupt = make_db("session/corrupt.db", dk3.value(), s3);
+  auto bytes = read_shared_file_all(corrupt.path);
+  WXDT_CHECK(bytes);
+  bytes.value().back() ^= 1;
+  write_raw_file(corrupt.path, bytes.value());
+
+  const auto pass_hex = bytes_to_hex(pass), raw_hex = bytes_to_hex(raw);
+  const auto run = [&](const JsonValue& keys, const std::filesystem::path& base) {
+    write_input(file, wxkit_export(keys));
+    auto cmd = run_wxdt_cli({"key", "import", "--from-file", path_to_utf8(file),
+                             "--root", path_to_utf8(base), "--keystore",
+                             path_to_utf8(store.config_dir()), "--json"}, tmp.path() / "log");
+    for (const auto& secret : {pass_hex, raw_hex, bytes_to_hex(dk1.value().enc_key),
+                               bytes_to_hex(s1), bytes_to_hex(s2), bytes_to_hex(s3),
+                               bytes_to_hex(s4), std::string("wxid_test")}) {
+      WXDT_CHECK(cmd.output.find(secret) == std::string::npos);
+    }
+    return cmd;
+  };
+
+  auto invalid = JsonValue::make_object();
+  invalid.set(bad.relative_path, wxkit_item(pass_hex, bytes_to_hex(s4)));
+  invalid.set(db3.relative_path, wxkit_item(raw_hex, bytes_to_hex(s1)));
+  invalid.set("message/absent.db", wxkit_item(raw_hex, bytes_to_hex(s3)));
+  invalid.set(db1.relative_path, wxkit_item(pass_hex, bytes_to_hex(s1), "raw"));
+  const auto failures = check_report(run(invalid, root), 3, 0, 4, 0);
+  WXDT_CHECK(failures.as_array()[0].get("reason")->as_string().find("HMAC") != std::string::npos);
+  WXDT_CHECK(!std::filesystem::exists(store.storage_path()));
+
+  auto valid = JsonValue::make_object();
+  valid.set(bad.relative_path, wxkit_item(raw_hex, bytes_to_hex(s4)));
+  check_report(run(valid, root), 0, 1, 0, 0);
+  auto stored = store.list();
+  WXDT_CHECK(stored && stored.value().size() == 1);
+  WXDT_CHECK(store.remove(stored.value().front().key_id));
+
+  auto keys = JsonValue::make_object();
+  keys.set(db1.relative_path, wxkit_item(pass_hex, bytes_to_hex(s1), "passphrase"));
+  keys.set(bad.relative_path, wxkit_item(pass_hex, bytes_to_hex(s4)));
+  keys.set(db3.relative_path, wxkit_item(raw_hex, bytes_to_hex(s3)));
+  keys.set(copy.relative_path, wxkit_item(raw_hex, bytes_to_hex(s3)));
+  keys.set(corrupt.relative_path, wxkit_item(raw_hex, bytes_to_hex(s3)));
+  keys.set(db2.relative_path, wxkit_item(pass_hex, bytes_to_hex(s2), "passphrase"));
+  auto mixed = check_report(run(keys, root), 5, 3, 2, 1);
+  const auto& rows = mixed.as_array();
+  WXDT_CHECK_EQ(rows[0].get("status")->as_string(), "verified");
+  WXDT_CHECK_EQ(rows[0].get("mode")->as_string(), "passphrase");
+  WXDT_CHECK_EQ(rows[2].get("rel_path")->as_string(), db3.relative_path);
+  WXDT_CHECK_EQ(rows[3].get("status")->as_string(), "skipped");
+  WXDT_CHECK_EQ(rows[4].get("status")->as_string(), "failed");
+  auto summary = store.list();
+  WXDT_CHECK(summary && summary.value().size() == 2);
+  WXDT_CHECK_EQ(summary.value()[0].form, KeyForm::Passphrase);
+  WXDT_CHECK_EQ(summary.value()[0].matched_salts, 2u);
+  WXDT_CHECK_EQ(summary.value()[1].form, KeyForm::Raw);
+  WXDT_CHECK_EQ(summary.value()[1].matched_salts, 1u);
+  WXDT_CHECK(!store.resolve(s4));
+  auto verified = store.verify({db1, db2, db3, copy});
+  WXDT_CHECK(verified && verified.value().all_matched());
+
+  auto repeat = JsonValue::make_object();
+  repeat.set(db1.relative_path, wxkit_item(pass_hex, bytes_to_hex(s1), "passphrase"));
+  repeat.set(db3.relative_path, wxkit_item(raw_hex, bytes_to_hex(s3)));
+  check_report(run(repeat, storage.parent_path()), 0, 0, 0, 2);
+  check_report(run(repeat, tmp.path() / "missing"), 3, 0, 2, 0);
+
+  // Legacy text input still uses discovery, autodetection and its original JSON shape.
+  write_input(file, raw_hex + "\r\n");
+  auto legacy = run_wxdt_cli({"key", "import", "--stdin", "--root", path_to_utf8(root),
+                              "--keystore", path_to_utf8(tmp.path() / "legacy"), "--json"},
+                             tmp.path() / "log", file);
+  WXDT_CHECK(legacy.exit_code == 0 && legacy.output.find(raw_hex) == std::string::npos);
+  auto parsed = parse_json(legacy.output);
+  WXDT_CHECK(parsed && parsed.value().get("imported") && parsed.value().get("imported")->is_array());
+  WXDT_CHECK(parsed.value().get("matched_dbs") && parsed.value().get("matched_dbs")->as_int() == 3);
+}
+
+void test_wxkit_offline_and_limits() {
+  TempDir tmp("wxdt_offline_");
+  const auto file = tmp.path() / "input.txt";
+  const auto log = tmp.path() / "log";
+  KeyStore store(tmp.path() / "config");
+  const auto raw = make_test_raw_key(0x20u);
+  const auto key = bytes_to_hex(raw);
+  const auto salt = make_test_salt(0x55u);
+  const auto hex = bytes_to_hex(salt);
+  const auto run = [&](const std::string& input, bool stdin_mode, bool json = true) {
+    write_input(file, input);
+    std::vector<std::string> args{"key", "import", "--keystore", path_to_utf8(store.config_dir())};
+    if (json) args.push_back("--json");
+    if (stdin_mode) args.push_back("--stdin");
+    else args.insert(args.end(), {"--from-file", path_to_utf8(file)});
+    auto cmd = run_wxdt_cli(args, log, stdin_mode ? file : std::filesystem::path{});
+    WXDT_CHECK(cmd.output.find(key) == std::string::npos);
+    WXDT_CHECK(cmd.output.find(hex) == std::string::npos);
+    return cmd;
+  };
+  auto keys = JsonValue::make_object();
+  keys.set("contact/contact.db", wxkit_item(key, hex));
+  keys.set("message/short.db", wxkit_item(key.substr(1), hex));
+  keys.set("message/invalid.db", wxkit_item("!" + key.substr(1), hex));
+  keys.set("message/salt.db", wxkit_item(key, hex + "0"));
+  keys.set("message/digits.db", wxkit_item(key, "g" + hex.substr(1)));
+  keys.set("message/mode.db", wxkit_item(key, hex, "Raw"));
+  keys.set("../escape.db", wxkit_item(key, hex));
+  keys.set(key + ".db", wxkit_item(key, hex, hex));
+  keys.set("message/null.db", JsonValue::make_null());
+  const auto batch = wxkit_export(keys);
+  auto rows = check_report(run(batch, true), 5, 1, 8, 0);
+  WXDT_CHECK_EQ(rows.as_array()[0].get("status")->as_string(), "unverified");
+  auto resolved = store.resolve(salt);
+  WXDT_CHECK(resolved && resolved.value().enc_key == raw);
+  auto text = run(batch, false, false);
+  WXDT_CHECK_EQ(text.exit_code, 5);
+  WXDT_CHECK(text.output.find("unverified") != std::string::npos);
+
+  auto conflict = JsonValue::make_object();
+  conflict.set("contact/contact.db", wxkit_item(std::string(64, 'C'), hex));
+  check_report(run(wxkit_export(conflict), false), 3, 0, 1, 0);
+  resolved = store.resolve(salt);
+  WXDT_CHECK(resolved && resolved.value().enc_key == raw);
+
+  auto good = JsonValue::make_object();
+  const auto salt2 = make_test_salt(0x33u);
+  good.set("session/session.db", wxkit_item(key, bytes_to_hex(salt2), "passphrase"));
+  auto exact = wxkit_export(good);
+  exact.resize(4 * 1024 * 1024, ' ');
+  check_report(run(exact, false), 0, 1, 0, 0);
+  auto pass = store.resolve(salt2);
+  auto expected = derive_key_from_passphrase(raw, salt2);
+  WXDT_CHECK(pass && expected && pass.value().enc_key == expected.value().enc_key);
+  // Seeing an existing salt last still groups the new binding under its key ID.
+  auto extend = JsonValue::make_object();
+  extend.set("message/m.db", wxkit_item(key, bytes_to_hex(make_test_salt(0x11u)), "passphrase"));
+  extend.set("session/session.db", wxkit_item(key, bytes_to_hex(salt2), "passphrase"));
+  check_report(run(wxkit_export(extend), true), 0, 1, 0, 1);
+  auto list = store.list();
+  WXDT_CHECK(list && list.value().size() == 2 && list.value()[1].matched_salts == 2);
+
+  exact.push_back(' ');
+  WXDT_CHECK(run(exact, false).exit_code == 3);
+  WXDT_CHECK(run(exact, true).exit_code == 3);
+  WXDT_CHECK(run("{\"keys\":{\"" + key + "\":", false).exit_code == 3);
+  WXDT_CHECK(run("{\"keys\":{}}", true).exit_code == 3);
+
+  std::string many = "{\"keys\":{";
+  for (int i = 0; i < 1024; ++i) {
+    if (i) many += ',';
+    many += "\"" + std::to_string(i) + ".db\":null";
+  }
+  check_report(run(many + "}}", false), 3, 0, 1024, 0);
+  auto over = run(many + ",\"extra.db\":null}}", false);
+  WXDT_CHECK(over.exit_code == 3 && over.output.find("1024") != std::string::npos);
+}
+
 void test_overly_permissive_permissions_rejected_on_linux() {
 #ifdef _WIN32
   WXDT_SKIP_TEST("POSIX 0600/0700 chmod test applies to Linux only");
@@ -202,6 +422,8 @@ void test_overly_permissive_permissions_rejected_on_linux() {
 }  // namespace
 
 void register_keystore_tests() {
+  register_test("keystore", "wxkit_page_verification", test_wxkit_page_verification);
+  register_test("keystore", "wxkit_offline_and_limits", test_wxkit_offline_and_limits);
   register_test("keystore", "import_discrimination_list_no_leak_verify_remove",
                 test_import_discrimination_list_no_leak_verify_and_remove);
   register_test("keystore", "overly_permissive_permissions_rejected_linux",
