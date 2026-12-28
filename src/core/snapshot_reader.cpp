@@ -14,6 +14,7 @@ bool SourceFingerprint::operator==(const SourceFingerprint& o) const noexcept {
          db_mtime_ns == o.db_mtime_ns &&
          db_salt_len == o.db_salt_len &&
          db_salt == o.db_salt &&
+         db_page1_hmac == o.db_page1_hmac &&
          wal_exists == o.wal_exists &&
          wal_size == o.wal_size &&
          wal_mtime_ns == o.wal_mtime_ns &&
@@ -29,7 +30,7 @@ Result<SourceFingerprint> SnapshotReader::read_fingerprint(
     const std::filesystem::path& db_path) {
   SourceFingerprint fp;
   SharedFileStat db_stat{};
-  auto db_prefix = read_shared_file_prefix(db_path, CipherParams::kSaltSize, &db_stat);
+  auto db_prefix = read_shared_file_prefix(db_path, CipherParams::kPageSize, &db_stat);
   if (!db_prefix.ok()) {
     return db_prefix.error();
   }
@@ -39,6 +40,11 @@ Result<SourceFingerprint> SnapshotReader::read_fingerprint(
       std::min<std::size_t>(db_prefix.value().size(), CipherParams::kSaltSize));
   if (fp.db_salt_len > 0) {
     std::memcpy(fp.db_salt.data(), db_prefix.value().data(), fp.db_salt_len);
+  }
+  if (db_prefix.value().size() == CipherParams::kPageSize) {
+    std::memcpy(fp.db_page1_hmac.data(),
+                db_prefix.value().data() + CipherParams::kPageSize - CipherParams::kHmacSize,
+                CipherParams::kHmacSize);
   }
 
   const std::filesystem::path wal_path = wal_path_for(db_path);
@@ -107,6 +113,10 @@ Result<RawSnapshot> SnapshotReader::capture(
       consistent = (std::memcmp(db_bytes.data(),
                                 fp_before.db_salt.data(),
                                 fp_before.db_salt_len) == 0);
+    }
+    if (consistent && db_bytes.size() >= CipherParams::kPageSize) {
+      consistent = std::memcmp(db_bytes.data() + CipherParams::kPageSize - CipherParams::kHmacSize,
+                               fp_before.db_page1_hmac.data(), CipherParams::kHmacSize) == 0;
     }
     if (consistent && wal_bytes.size() >= fp_before.wal_header_len &&
         fp_before.wal_header_len > 0) {

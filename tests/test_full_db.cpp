@@ -13,6 +13,63 @@ namespace wxdt::test {
 
 namespace {
 
+void test_preallocation_requires_authenticated_header_and_zero_tail() {
+  TempDir tmp;
+  const auto source = tmp.path() / "msg.db";
+  const auto mirror = tmp.path() / "msg.plain.db";
+  const auto salt = make_test_salt(11);
+  auto key = derive_key_from_raw(make_test_raw_key(42), salt);
+  WXDT_CHECK(key);
+  constexpr auto size = CipherParams::kPageSize;
+  const auto plain = make_valid_sqlite3_80reserve_2page_db();
+  const auto padded = [&](const std::vector<std::uint8_t>& data) {
+    auto encrypted = encrypt_plain_db(data, key.value(), salt);
+    encrypted.resize(8 * size);
+    return encrypted;
+  };
+  SnapshotOptions opts;
+  opts.max_attempts = 1;
+  MirrorCheckpoint cp;
+  write_raw_file(source, padded(plain));
+  auto full = MirrorWriter::materialize_full(source, key.value(), mirror, opts, &cp);
+  WXDT_CHECK(full && full.value().main_db_pages == 8 && full.value().effective_pages == 2);
+  WXDT_CHECK(cp.output_pages == 2 && cp.page_hmacs.size() == 2);
+  WXDT_CHECK(read_shared_file_all(mirror).value() == plain);
+  const auto reject = [&](const std::vector<std::uint8_t>& encrypted, std::uint32_t page) {
+    write_raw_file(source, encrypted);
+    MirrorStats stats;
+    auto bad = MirrorWriter::materialize_full(source, key.value(), mirror, opts, nullptr, &stats);
+    WXDT_CHECK(!bad && bad.error().code == ErrorCode::HmacMismatch && bad.error().page_no == page);
+    WXDT_CHECK(stats.hmac_failures == 1);
+    auto delta = MirrorWriter::apply_incremental(source, key.value(), cp, mirror, opts);
+    WXDT_CHECK(!delta && delta.error().code == ErrorCode::HmacMismatch &&
+               delta.error().page_no == page);
+    WXDT_CHECK(read_shared_file_all(mirror).value() == plain);
+  };
+  auto bad = padded(plain);
+  bad.back() = 1;  // Even the last byte rules out ignoring the first blank page.
+  reject(bad, 3);
+  bad = padded(plain);
+  bad[32] ^= 1;
+  reject(bad, 1);
+  bad = padded(plain);
+  std::memset(bad.data() + size, 0, size);
+  reject(bad, 2);  // Blank page inside declared range.
+  auto inconsistent = plain;
+  inconsistent[95] ^= 1;
+  reject(padded(inconsistent), 3);
+  for (auto count : {0u, 8u, 9u}) {
+    auto invalid = plain;
+    write_be32(invalid.data() + 28, count);
+    reject(padded(invalid), 3);
+  }
+  for (auto high : {std::uint8_t{0}, std::uint8_t{8}}) {
+    auto invalid = plain;
+    invalid[16] = high;
+    reject(padded(invalid), 3);
+  }
+}
+
 void test_lock_byte_main_pages() {
   const auto salt = make_test_salt(42);
   auto key = derive_key_from_raw(make_test_raw_key(32), salt);
@@ -204,6 +261,8 @@ void test_snapshot_reader_concurrent_change_retry_and_exhaustion() {
 }  // namespace
 
 void register_full_db_tests() {
+  register_test("full_db", "authenticated_preallocation_guards",
+                test_preallocation_requires_authenticated_header_and_zero_tail);
   register_test("full_db", "lock_byte_main_pages", test_lock_byte_main_pages);
   register_test("full_db", "materialize_byte_for_byte_and_modeled_differences",
                 test_full_db_materialize_byte_for_byte_and_modeled_differences);

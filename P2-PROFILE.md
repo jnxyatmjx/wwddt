@@ -1,6 +1,20 @@
 # P2 Windows 实机核对清单
 
-以下各项均为【需探查】。表名、字段名和候选顺序来自 [wechat4_default_v1](src/core/adapter.cpp)。尚无实机验证过的指纹。建议先在本机运行 `wxdt doctor --probe --root PATH --json`，再用合成用例之外的本机抽查核实语义。结构报告不能验证撤回状态码、发送方向等具体含义。不要分享明文库、密钥或聊天查询输出。
+除已注明的实机记录外，以下各项仍需探查。表名、字段名和候选顺序来自 [wechat4_default_v1](src/core/adapter.cpp)。尚无实机验证过的完整指纹。建议先在本机运行 `wxdt doctor --probe --root PATH --json`，再用本机抽查核实语义。结构报告不能验证撤回状态码、发送方向等具体含义。不要分享明文库、密钥或聊天查询输出。
+
+## 2026-12-28 Windows 真机 probe
+
+微信 4.x 的 `contact/contact.db` 中，`contact` 已正确绑定。实测群成员相关结构如下。
+
+| 表 | 观测到的列 | 读取规则 |
+| --- | --- | --- |
+| `chat_room` | `id INTEGER PRIMARY KEY, username, owner, ext_buffer` | 用 `username` 核对群身份。整数成员模式下不拆分 `ext_buffer`，其编码仍待核实。 |
+| `chatroom_member` | `room_id INTEGER, member_id INTEGER` | 两端分别按本库 `name2id.rowid` 查找用户名。 |
+| `name2id` | `username` | 使用 SQLite 隐式 `rowid`，与消息分片的发送者映射分开。 |
+
+尚未确认 `chat_room.id` 与 `name2id.rowid` 是否共用编号。保留能解析的成员，查不到、类型不符或群名无法核对时跳过该行，并在 probe 中标记 `chatroom_member` 和联系人库降级。报告只给出结构性警告，不输出 ID 或用户名。禁止按数字相等直接关联 `chat_room.id`。缺少可选群表时按 Profile 的群后缀核对。
+
+`message_0.db`、`biz_message_0.db`、`message_resource.db`、`message_fts.db` 的物理大小依次为 10、30、30、50 MiB，分别从第 19、22、25、73 页首次报 HMAC 错误。尾部预分配仍待逐库验证。运行 `wxdt sync --mirror-only --root PATH --json`，比较 `main_pages`（物理页数）、`effective_pages`（主库有效页数）和 `pages`（回放 WAL 后的镜像页数）。只有首页验证通过、页大小为 4096、变更计数器与 version-valid-for 一致、声明页数在有效范围内且剩余整段全零时，才会扣除预留尾部。另需核对 `hmac_failures` 和 `integrity_check`。
 
 ## 表与字段
 
@@ -21,14 +35,14 @@
 8. 可选表 `chatroom` `chat_room` `chatroom_info` `GroupContact`。
 9. `username` 必需 `chatroom_name` `username` `user_name` `room_name` `usrName`。
 10. `owner` 可选 `owner` `room_owner` `chatroom_owner`。
-11. `members_blob` 可选 `member_list` `members` `user_name_list` `room_data` `ext_buffer`。
+11. `members_blob` 可选 `member_list` `members` `user_name_list` `room_data`。仅在缺少这些列且未绑定整数成员表时，尝试将 `room_extension`（`ext_buffer`）作为旧版成员列表读取。
 12. `display_names` 可选 `display_name_list` `member_nick_list` `room_nick_list`。
 
 ### chatroom_member
 
 13. 可选表 `chatroom_member` `chatroom_members` `room_member`。
-14. `room_username` 必需 `room_username` `chatroom_name` `room_name` `chatroom`。
-15. `member_username` 必需 `member_username` `username` `user_name` `wxid`。
+14. 优先绑定完整的文本用户名对。群名候选为 `room_username` `chatroom_name` `room_name` `chatroom`。
+15. 成员名候选为 `member_username` `username` `user_name` `wxid`。文本列不齐时需同时有 `room_id`、`member_id` 和可用的同库 `name2id` 映射。
 16. `group_nickname` 可选 `group_nickname` `display_name` `member_nickname` `nick_name` `room_nick`。
 
 ### session
@@ -41,7 +55,7 @@
 22. `last_msg_type` 可选 `last_msg_type` `last_msg_local_type` `msg_type` `nMsgType`。
 23. `last_msg_sender` 可选 `last_msg_sender` `last_sender_display_name` `sender`。
 
-### name2id
+### name2id（消息分片）
 
 24. 可选表 `Name2Id` `wxid_map` `user_id_map`。
 25. `id` 必需 `id` `user_id` `local_id` `name_id` `rowid`。
@@ -80,7 +94,7 @@
 50. 联系人标志位的含义尚未核实，保留原值。头像列仅作引用。
 51. 群成员列表和群昵称列表按位置对应，分隔符候选依次为分号、BEL（0x07）、换行、逗号。需核实 `room_data` 或 `ext_buffer` 是否为二进制编码。独立群成员表中的非空昵称优先。
 52. 群发送者优先取独立用户名列，再用整数发送者 ID 查同分片 Name2Id，最后尝试内容前缀。核实是否需要其他关联方式。
-53. Name2Id 的显式整数列优先，缺失时尝试 SQLite 隐式 `rowid`。核对实际映射与起始编号。
+53. 消息分片内 Name2Id 的显式整数列优先，缺失时尝试 SQLite 隐式 `rowid`。核对实际映射与起始编号。
 54. 群正文前缀为 2 至 64 个英文字母、数字或 `_ - @` 组成的标识，后接冒号与 LF 或 CRLF。核对与独立列同时存在的情况。
 55. `is_sender=1` 视为本人发送，0 视为对方。核实旧版本是否反向。当前不从账号目录名推断 self_username。
 56. 原地撤回状态码候选为 5、10002。核实这些值是否可能是普通发送状态。

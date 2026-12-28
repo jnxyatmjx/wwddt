@@ -1184,6 +1184,7 @@ int cmd_sync(const std::vector<std::string>& args) {
         item.set("kind", JsonValue::make_string(source_db_kind_name(db.kind)));
         item.set("pages", JsonValue::make_int(stats.output_pages));
         item.set("main_pages", JsonValue::make_int(stats.main_db_pages));
+        item.set("effective_pages", JsonValue::make_int(stats.effective_pages));
         item.set("wal_frames", JsonValue::make_int(stats.wal_total_frames));
         item.set("wal_committed_frames", JsonValue::make_int(stats.wal_committed_frames));
         item.set("commit_pages", JsonValue::make_int(stats.commit_db_pages));
@@ -1199,6 +1200,8 @@ int cmd_sync(const std::vector<std::string>& args) {
         std::cout << "[" << Discovery::redact_account_id(acct.account_id) << "] "
                   << db.relative_path
                   << ": pages=" << stats.output_pages
+                  << " main_pages=" << stats.main_db_pages
+                  << " effective_pages=" << stats.effective_pages
                   << " wal_frames=" << stats.wal_total_frames
                   << " commit_pages=" << stats.commit_db_pages
                   << " hmac_failures=" << stats.hmac_failures

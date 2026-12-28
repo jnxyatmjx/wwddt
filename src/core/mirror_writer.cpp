@@ -43,6 +43,118 @@ Result<bool> MirrorWriter::materialize_page(
   return changed;
 }
 
+namespace {
+
+constexpr std::size_t kPageBytes = CipherParams::kPageSize;
+
+std::uint32_t effective_main_pages(Span<const std::uint8_t> source,
+                                   const std::uint8_t* authenticated_header,
+                                   std::uint32_t physical_pages) {
+  const auto declared = read_be32(authenticated_header + 28);
+  if (read_be16(authenticated_header + 16) != kPageBytes ||
+      read_be32(authenticated_header + 24) != read_be32(authenticated_header + 92) ||
+      declared == 0 || declared >= physical_pages) {
+    return physical_pages;
+  }
+  const auto tail = source.subspan(declared * kPageBytes);
+  return std::all_of(tail.begin(), tail.end(), [](std::uint8_t b) { return b == 0; })
+             ? declared : physical_pages;
+}
+
+// Full and incremental mirrors must select exactly the same pages and tags.
+Result<void> apply_snapshot(const RawSnapshot& snap, const DerivedKey& key,
+                            const std::filesystem::path& path, const MirrorCheckpoint* previous,
+                            IncrementalDelta& delta) {
+  auto& stats = delta.stats;
+  stats.fingerprint = snap.fingerprint;
+  stats.attempts_used = snap.attempts_used;
+  if (snap.db_bytes.size() / kPageBytes >= UINT32_MAX) {
+    return Error{ErrorLayer::Engine, ErrorCode::UnsupportedFormat, "Too many database pages"};
+  }
+  stats.main_db_pages = static_cast<std::uint32_t>(snap.db_bytes.size() / kPageBytes);
+  stats.effective_pages = stats.main_db_pages;
+  auto index = WalReplayer::index_frames(snap.wal_bytes, stats.main_db_pages);
+  if (!index) return index.error();
+  const auto& wal = index.value();
+  stats.wal_total_frames = wal.total_valid_frames;
+  stats.wal_committed_frames = wal.committed_frame_count;
+  stats.commit_db_pages = wal.commit_db_pages;
+  stats.wal_truncated = wal.truncated_tail;
+  stats.wal_warning = wal.warning;
+
+  // Only the main header describes the main file's padding. A committed
+  // replacement still wins if the superseded main header is unreadable.
+  const Span<const std::uint8_t> source(snap.db_bytes);
+  std::array<std::uint8_t, kPageBytes> header{};
+  PageHmac header_tag{};
+  auto first = MirrorWriter::materialize_page(1, source.subspan(0, kPageBytes), key,
+                                              header, header_tag);
+  if (first) {
+    stats.effective_pages = effective_main_pages(source, header.data(), stats.main_db_pages);
+  } else if (!wal.committed_page_offsets.count(1)) {
+    return first.error();
+  }
+
+  const auto pages = wal.commit_db_pages ? wal.commit_db_pages : stats.effective_pages;
+  std::vector<std::uint8_t> bytes;
+  if (pages == UINT32_MAX || pages > bytes.max_size() / kPageBytes) {
+    return Error{ErrorLayer::Engine, ErrorCode::UnsupportedFormat, "Mirror too large"};
+  }
+  stats.output_pages = delta.total_pages = pages;
+  if (previous) {
+    auto base = read_shared_file_all(path);
+    if (!base) return base.error();
+    bytes = std::move(base.value());
+    if (bytes.size() != std::uint64_t(previous->output_pages) * kPageBytes) previous = nullptr;
+  }
+  bytes.resize(pages * kPageBytes);
+  auto& next = delta.checkpoint;
+  next.fingerprint = snap.fingerprint;
+  next.output_pages = pages;
+  next.page_hmacs.resize(pages);
+  for (std::uint32_t page = 1; page <= pages; ++page) {
+    const auto offset = (page - 1) * kPageBytes;
+    auto plain = Span<std::uint8_t>(bytes).subspan(offset, kPageBytes);
+    auto& tag = next.page_hmacs[page - 1];
+    const auto* old = previous && page <= previous->output_pages
+                          ? &previous->page_hmacs[page - 1] : nullptr;
+    const auto frame = wal.committed_page_offsets.find(page);
+    if (page == 1 && frame == wal.committed_page_offsets.end()) {
+      // Restore the source header even if a previous WAL only patched db_size.
+      std::copy(header.begin(), header.end(), plain.begin());
+      tag = header_tag;
+      if (!old || tag != *old) ++delta.changed_pages;
+      continue;
+    }
+    Span<const std::uint8_t> encrypted;
+    if (frame != wal.committed_page_offsets.end()) {
+      encrypted = Span<const std::uint8_t>(snap.wal_bytes).subspan(frame->second, kPageBytes);
+    } else if (page <= stats.effective_pages) {
+      encrypted = source.subspan(offset, kPageBytes);
+    } else {
+      // Sparse WAL growth past logical EOF must never retain old mirror bytes.
+      std::fill(plain.begin(), plain.end(), 0);
+      if (!old || *old != PageHmac{}) ++delta.changed_pages;
+      continue;
+    }
+    auto applied = MirrorWriter::materialize_page(page, encrypted, key, plain, tag, old);
+    if (!applied) return applied.error();
+    if (applied.value()) ++delta.changed_pages;
+  }
+  if (!is_supported_sqlite_header_page_size(bytes.data())) {
+    return Error{ErrorLayer::Engine, ErrorCode::UnsupportedFormat,
+                 "Decrypted Page 1 header declares a non-4096 SQLite page size"};
+  }
+  if (wal.commit_db_pages) write_be32(bytes.data() + 28, pages);
+  if (!previous || delta.changed_pages || pages != previous->output_pages) {
+    return write_private_file_atomic(path, bytes);
+  }
+  next.integrity_status = previous->integrity_status;
+  return Result<void>::success();
+}
+
+}  // namespace
+
 Result<MirrorStats> MirrorWriter::materialize_full(
     const std::filesystem::path& source_db_path,
     const DerivedKey& key,
@@ -64,111 +176,27 @@ Result<MirrorStats> MirrorWriter::materialize_full(
     if (!snap_res.ok()) {
       return snap_res.error();
     }
-    RawSnapshot& snap = snap_res.value();
-
-    MirrorStats stats;
-    stats.fingerprint = snap.fingerprint;
-    stats.main_db_pages =
-        static_cast<std::uint32_t>(snap.db_bytes.size() / CipherParams::kPageSize);
-    stats.attempts_used = outer_attempt + snap.attempts_used - 1;
-
-    // Index WAL first so stats reflect WAL frame counts even if an HMAC check fails.
-    auto wal_idx_res = WalReplayer::index_frames(snap.wal_bytes);
-    if (!wal_idx_res.ok()) {
-      if (out_failure_stats != nullptr) {
-        *out_failure_stats = stats;
-      }
-      return wal_idx_res.error();
+    IncrementalDelta delta;
+    auto result = apply_snapshot(snap_res.value(), key, mirror_out_path, nullptr, delta);
+    auto& stats = delta.stats;
+    stats.attempts_used += outer_attempt - 1;
+    if (result) {
+      stats.hmac_failures = cumulative_hmac_failures;
+      if (out_checkpoint) *out_checkpoint = std::move(delta.checkpoint);
+      return stats;
     }
-    const WalIndex& wal_idx = wal_idx_res.value();
-    stats.wal_total_frames = wal_idx.total_valid_frames;
-    stats.wal_committed_frames = wal_idx.committed_frame_count;
-    stats.commit_db_pages = wal_idx.commit_db_pages;
-    stats.wal_truncated = wal_idx.truncated_tail;
-    stats.wal_warning = wal_idx.warning;
-
-    const std::uint32_t final_pages =
-        (wal_idx.commit_db_pages > 0) ? wal_idx.commit_db_pages : stats.main_db_pages;
-    stats.output_pages = final_pages;
-
-    std::vector<std::uint8_t> mirror_bytes(
-        static_cast<std::size_t>(final_pages) * CipherParams::kPageSize, 0);
-    std::vector<PageHmac> page_hmacs(final_pages);
-
-    bool hmac_failed_this_attempt = false;
-    for (std::uint32_t page_no = 1; page_no <= final_pages; ++page_no) {
-      Span<const std::uint8_t> enc_page;
-      auto wal_it = wal_idx.committed_page_offsets.find(page_no);
-      if (wal_it != wal_idx.committed_page_offsets.end()) {
-        enc_page = Span<const std::uint8_t>(snap.wal_bytes)
-                       .subspan(wal_it->second, CipherParams::kPageSize);
-      } else if (page_no <= stats.main_db_pages) {
-        const std::size_t off =
-            static_cast<std::size_t>(page_no - 1) * CipherParams::kPageSize;
-        enc_page = Span<const std::uint8_t>(snap.db_bytes)
-                       .subspan(off, CipherParams::kPageSize);
-      } else {
-        // Page beyond main_db_pages not present in WAL remains zero-filled.
-        continue;
-      }
-
-      Span<std::uint8_t> out_page(
-          mirror_bytes.data() +
-              static_cast<std::size_t>(page_no - 1) * CipherParams::kPageSize,
-          CipherParams::kPageSize);
-      auto dec_res = materialize_page(page_no, enc_page, key, out_page, page_hmacs[page_no - 1]);
-      if (!dec_res.ok()) {
-        if (dec_res.error().code == ErrorCode::HmacMismatch) {
-          ++cumulative_hmac_failures;
-          stats.hmac_failures = cumulative_hmac_failures;
-          last_hmac_error = dec_res.error();
-          hmac_failed_this_attempt = true;
-          if (out_failure_stats != nullptr) {
-            *out_failure_stats = stats;
-          }
-          break;
-        }
-        return dec_res.error();
-      }
+    if (result.error().code != ErrorCode::HmacMismatch) {
+      if (out_failure_stats) *out_failure_stats = stats;
+      return result.error();
     }
-
-    if (hmac_failed_this_attempt) {
-      if (outer_attempt < max_attempts && backoff_ms > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
-        backoff_ms = std::min(backoff_ms * 2, std::max(backoff_ms, snap_opts.max_backoff_ms));
-        continue;
-      }
-      if (outer_attempt < max_attempts) {
-        continue;
-      }
-      return last_hmac_error;
+    stats.hmac_failures = ++cumulative_hmac_failures;
+    if (out_failure_stats) *out_failure_stats = stats;
+    last_hmac_error = result.error();
+    if (outer_attempt < max_attempts && backoff_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+      backoff_ms = std::min(backoff_ms * 2, std::max(backoff_ms, snap_opts.max_backoff_ms));
     }
-
-    if (final_pages >= 1 && !is_supported_sqlite_header_page_size(mirror_bytes.data())) {
-      return Error{ErrorLayer::Engine, ErrorCode::UnsupportedFormat,
-                   "Decrypted Page 1 header declares a non-4096 SQLite page size"};
-    }
-
-    // DESIGN.md 4.3: update SQLite in-header database size [28..32) to WAL commit page count.
-    if (wal_idx.commit_db_pages > 0 && final_pages >= 1) {
-      write_be32(mirror_bytes.data() + 28, final_pages);
-    }
-
-    auto write_res = write_private_file_atomic(mirror_out_path, mirror_bytes);
-    if (!write_res.ok()) {
-      return write_res.error();
-    }
-
-    stats.hmac_failures = cumulative_hmac_failures;
-    if (out_checkpoint != nullptr) {
-      out_checkpoint->integrity_status.clear();
-      out_checkpoint->fingerprint = snap.fingerprint;
-      out_checkpoint->output_pages = final_pages;
-      out_checkpoint->page_hmacs = std::move(page_hmacs);
-    }
-    return stats;
   }
-
   return last_hmac_error;
 }
 
@@ -199,94 +227,9 @@ Result<IncrementalDelta> MirrorWriter::apply_incremental(
   if (!snap_res.ok()) {
     return snap_res.error();
   }
-  const RawSnapshot& snap = snap_res.value();
-
-  if (snap.fingerprint == prev_checkpoint.fingerprint && prev_checkpoint.output_pages < kLockBytePage) {
-    IncrementalDelta delta;
-    delta.changed_pages = 0;
-    delta.total_pages = prev_checkpoint.output_pages;
-    delta.stats.fingerprint = snap.fingerprint;
-    delta.stats.main_db_pages =
-        static_cast<std::uint32_t>(snap.db_bytes.size() / CipherParams::kPageSize);
-    delta.stats.output_pages = prev_checkpoint.output_pages;
-    delta.checkpoint = prev_checkpoint;
-    return delta;
-  }
-
-  auto existing_mirror_res = read_shared_file_all(mirror_path, nullptr);
-  if (!existing_mirror_res.ok()) {
-    return existing_mirror_res.error();
-  }
-
-  auto wal_idx_res = WalReplayer::index_frames(snap.wal_bytes);
-  if (!wal_idx_res.ok()) {
-    return wal_idx_res.error();
-  }
-  const WalIndex& wal_idx = wal_idx_res.value();
-
-  const auto main_pages =
-      static_cast<std::uint32_t>(snap.db_bytes.size() / CipherParams::kPageSize);
-  const std::uint32_t final_pages =
-      (wal_idx.commit_db_pages > 0) ? wal_idx.commit_db_pages : main_pages;
-
-  std::vector<std::uint8_t> mirror_bytes = std::move(existing_mirror_res.value());
-  mirror_bytes.resize(static_cast<std::size_t>(final_pages) * CipherParams::kPageSize, 0);
-
-  std::vector<PageHmac> next_hmacs(final_pages);
-  std::uint32_t changed_pages = 0;
-
-  for (std::uint32_t page_no = 1; page_no <= final_pages; ++page_no) {
-    Span<const std::uint8_t> enc_page;
-    auto wal_it = wal_idx.committed_page_offsets.find(page_no);
-    if (wal_it != wal_idx.committed_page_offsets.end()) {
-      enc_page = Span<const std::uint8_t>(snap.wal_bytes)
-                     .subspan(wal_it->second, CipherParams::kPageSize);
-    } else if (page_no <= main_pages) {
-      const std::size_t off =
-          static_cast<std::size_t>(page_no - 1) * CipherParams::kPageSize;
-      enc_page = Span<const std::uint8_t>(snap.db_bytes)
-                     .subspan(off, CipherParams::kPageSize);
-    } else {
-      continue;
-    }
-
-    Span<std::uint8_t> out_page(
-        mirror_bytes.data() +
-            static_cast<std::size_t>(page_no - 1) * CipherParams::kPageSize,
-        CipherParams::kPageSize);
-    const auto* previous = page_no <= prev_checkpoint.output_pages
-                               ? &prev_checkpoint.page_hmacs[page_no - 1] : nullptr;
-    auto applied = materialize_page(page_no, enc_page, key, out_page,
-                                    next_hmacs[page_no - 1], previous);
-    if (!applied) return applied.error();
-    if (applied.value()) ++changed_pages;
-  }
-
-  if (wal_idx.commit_db_pages > 0 && final_pages >= 1) {
-    write_be32(mirror_bytes.data() + 28, final_pages);
-  }
-
-  if (changed_pages > 0 || final_pages != prev_checkpoint.output_pages) {
-    auto write_res = write_private_file_atomic(mirror_path, mirror_bytes);
-    if (!write_res.ok()) {
-      return write_res.error();
-    }
-  }
-
   IncrementalDelta delta;
-  delta.changed_pages = changed_pages;
-  delta.total_pages = final_pages;
-  delta.stats.fingerprint = snap.fingerprint;
-  delta.stats.main_db_pages = main_pages;
-  delta.stats.wal_total_frames = wal_idx.total_valid_frames;
-  delta.stats.wal_committed_frames = wal_idx.committed_frame_count;
-  delta.stats.commit_db_pages = wal_idx.commit_db_pages;
-  delta.stats.output_pages = final_pages;
-  delta.stats.wal_truncated = wal_idx.truncated_tail;
-  delta.stats.wal_warning = wal_idx.warning;
-  delta.checkpoint.fingerprint = snap.fingerprint;
-  delta.checkpoint.output_pages = final_pages;
-  delta.checkpoint.page_hmacs = std::move(next_hmacs);
+  auto result = apply_snapshot(snap_res.value(), key, mirror_path, &prev_checkpoint, delta);
+  if (!result) return result.error();
   return delta;
 }
 

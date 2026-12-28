@@ -951,6 +951,12 @@ Result<std::optional<MirrorCheckpoint>> Store::load_db_checkpoint(
       cp.fingerprint.db_salt_len = static_cast<std::uint32_t>(sb.size());
     }
   }
+  if (const auto* v = fp.get("db_page1_hmac_hex"); v && v->is_string()) {
+    std::vector<std::uint8_t> tag;
+    if (hex_to_bytes(v->as_string(), tag) && tag.size() == CipherParams::kHmacSize) {
+      std::memcpy(cp.fingerprint.db_page1_hmac.data(), tag.data(), tag.size());
+    }
+  }
   if (const auto* v = fp.get("wal_exists"); v != nullptr && v->is_bool()) {
     cp.fingerprint.wal_exists = v->as_bool();
   }
@@ -999,6 +1005,7 @@ Result<void> Store::save_db_checkpoint(
   fp.set("db_salt_hex",
          JsonValue::make_string(bytes_to_hex(Span<const std::uint8_t>(
              cp.fingerprint.db_salt.data(), cp.fingerprint.db_salt_len))));
+  fp.set("db_page1_hmac_hex", JsonValue::make_string(bytes_to_hex(cp.fingerprint.db_page1_hmac)));
   fp.set("wal_exists", JsonValue::make_bool(cp.fingerprint.wal_exists));
   fp.set("wal_size", JsonValue::make_int(static_cast<std::int64_t>(cp.fingerprint.wal_size)));
   fp.set("wal_mtime_ns",

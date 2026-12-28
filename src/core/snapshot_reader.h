@@ -17,6 +17,8 @@ struct SourceFingerprint {
   std::uint64_t db_mtime_ns = 0;
   std::array<std::uint8_t, CipherParams::kSaltSize> db_salt{};
   std::uint32_t db_salt_len = 0;
+  // Main page 1 can change inside a preallocated file before mtime advances.
+  std::array<std::uint8_t, CipherParams::kHmacSize> db_page1_hmac{};
 
   bool wal_exists = false;
   std::uint64_t wal_size = 0;

@@ -111,11 +111,12 @@ struct TableBinding {
   const TableSpec* spec = nullptr;
   std::string table_name;
   std::vector<ColumnProbeInfo> columns;
-  // logical_field -> (actual_column_name, column_index_in_pragma_or_-1_for_rowid)
+  // Logical field -> actual column name (including implicit rowid).
   std::map<std::string, std::string> bound_columns;
   std::vector<std::string> missing_required;
   std::vector<std::string> unknown_columns;
   bool degraded = false;
+  bool member_ids = false;
 };
 
 Result<std::vector<std::string>> list_user_tables(const SqliteDb& db) {
@@ -193,6 +194,10 @@ TableBinding bind_table_columns(
       const std::string cand_lower = ascii_lower(cand);
       for (const auto& col : cols) {
         if (ascii_lower(col.name) == cand_lower) {
+          if (spec.logical_entity == "contact_name2id" && cand_lower == "rowid") {
+            // A declared column shadows the implicit rowid. Do not guess its semantics.
+            binding.degraded = true;
+          }
           binding.bound_columns[fspec.logical_name] = col.name;
           claimed_actual_lower.insert(ascii_lower(col.name));
           found = true;
@@ -221,7 +226,18 @@ TableBinding bind_table_columns(
     }
   }
 
-  binding.degraded = !binding.missing_required.empty();
+  // Prefer the complete legacy username pair. Never mix an ID with a username.
+  if (spec.logical_entity == "chatroom_member" &&
+      (!binding.bound_columns.count("room_username") ||
+       !binding.bound_columns.count("member_username")) &&
+      binding.bound_columns.count("room_id") && binding.bound_columns.count("member_id")) {
+    binding.member_ids = true;
+    auto& missing = binding.missing_required;
+    missing.erase(std::remove_if(missing.begin(), missing.end(), [](const std::string& field) {
+      return field == "room_username" || field == "member_username";
+    }), missing.end());
+  }
+  binding.degraded = binding.degraded || !binding.missing_required.empty();
   return binding;
 }
 
@@ -244,6 +260,105 @@ JsonValue extract_unmapped_column_value(const SqliteStmt& stmt, int col) {
     }
     default:
       return JsonValue::make_null();
+  }
+}
+
+TableBinding contact_binding(const SqliteDb& db, const SchemaProfile& profile,
+                             const std::vector<std::string>& tables, std::string_view entity) {
+  const auto* spec = profile.find_table_spec(entity);
+  if (!spec) return {};
+  for (const auto& table : tables) {
+    if (!match_exact_ci(table, spec->candidates)) continue;
+    auto cols = read_table_columns(db, table);
+    if (cols) return bind_table_columns(db, table, cols.value(), *spec);
+    TableBinding failed;
+    failed.degraded = true;
+    return failed;
+  }
+  return {};
+}
+
+constexpr char kMemberWarning[] =
+    "chatroom_member: unresolved room_id or member_id in contact name2id.rowid";
+
+// Probe and import share the same joins. Probe returns only an existence flag,
+// never usernames or IDs. Import keeps valid rows when other IDs are unresolved.
+bool read_members(const SqliteDb& db, const SchemaProfile& profile,
+                  const std::vector<std::string>& tables, const TableBinding& members,
+                  ContactReadResult* output) {
+  const auto column = [&](const char* field) {
+    return "m." + sqlite_quote_ident(members.bound_columns.at(field));
+  };
+  std::string from = " FROM " + sqlite_quote_ident(members.table_name) + " AS m";
+  std::string room, member;
+  bool check_suffix = false;
+  if (members.member_ids) {
+    const auto names = contact_binding(db, profile, tables, "contact_name2id");
+    if (!names.spec || names.degraded) return false;
+    const auto table = sqlite_quote_ident(names.table_name);
+    const auto username = sqlite_quote_ident(names.bound_columns.at("username"));
+    const auto room_id = column("room_id");
+    const auto member_id = column("member_id");
+    room = "r." + username;
+    member = "u." + username;
+    // Never substitute chat_room.id. An unrelated contact can have that rowid.
+    from += " LEFT JOIN " + table + " AS r ON r.rowid=" + room_id +
+            " AND typeof(" + room_id + ")='integer'";
+    const auto rooms = contact_binding(db, profile, tables, "chatroom");
+    if (rooms.degraded) return false;
+    if (rooms.spec) {
+      from += " AND " + room + " IN (SELECT " +
+              sqlite_quote_ident(rooms.bound_columns.at("username")) + " FROM " +
+              sqlite_quote_ident(rooms.table_name) + ")";
+    } else {
+      check_suffix = true;
+      from += " AND substr(" + room + ",-length(?1))=?1";
+    }
+    from += " LEFT JOIN " + table + " AS u ON u.rowid=" + member_id +
+            " AND typeof(" + member_id + ")='integer'";
+  } else {
+    room = column("room_username");
+    member = column("member_username");
+  }
+
+  std::string sql;
+  if (!output) {
+    sql = "SELECT 1" + from + " WHERE typeof(" + room + ")!='text' OR " + room +
+          "='' OR typeof(" + member + ")!='text' OR " + member + "='' LIMIT 1";
+  } else {
+    sql = "SELECT " + room + "," + member + ",";
+    sql += members.bound_columns.count("group_nickname") ? column("group_nickname") : "NULL";
+    for (const auto& name : members.unknown_columns) sql += ",m." + sqlite_quote_ident(name);
+    sql += from;
+  }
+  auto query = db.prepare(sql);
+  if (!query) return false;
+  auto& stmt = query.value();
+  if (check_suffix && !stmt.bind_text(1, profile.chatroom_suffix)) return false;
+  bool complete = true;
+  for (;;) {
+    auto step = stmt.step();
+    if (!step) return false;
+    if (!step.value()) return complete;
+    if (!output) return false;
+    if (members.member_ids &&
+        (stmt.column_type(0) != SQLITE_TEXT || stmt.column_type(1) != SQLITE_TEXT)) {
+      complete = false;
+      continue;
+    }
+    RawChatroomMemberRow row;
+    row.room_username = stmt.column_text(0);
+    row.member_username = stmt.column_text(1);
+    if (row.room_username.empty() || row.member_username.empty()) {
+      if (members.member_ids) complete = false;
+      continue;
+    }
+    row.group_nickname = stmt.column_text(2);
+    int index = 3;
+    for (const auto& name : members.unknown_columns) {
+      row.unmapped.push_back({name, extract_unmapped_column_value(stmt, index++)});
+    }
+    output->chatroom_members.push_back(std::move(row));
   }
 }
 
@@ -438,7 +553,7 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
     p.tables.push_back(std::move(contact_tbl));
 
     // -------------------------------------------------------------------------
-    // 2. Contact 库：群信息表（【需探查】）
+    // 2. Contact 库：群信息表（2026-12-28 Windows 真机 probe）
     // -------------------------------------------------------------------------
     TableSpec chatroom_tbl;
     chatroom_tbl.logical_entity = "chatroom";
@@ -447,7 +562,7 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
     // 【需探查】 contact.db 中群聊表候选表名（可选，部分版本以独立表或关联成员表表达）
     chatroom_tbl.candidates = {"chatroom", "chat_room", "chatroom_info", "GroupContact"};
     chatroom_tbl.table_required = false;
-    chatroom_tbl.probe_note = "【需探查】群聊主表名、群主及成员存储格式";
+    chatroom_tbl.probe_note = "Windows chat_room 已确认，ext_buffer 编码待核实";
     chatroom_tbl.fields = {
         // 【需探查】 群 username 候选列名
         {"username", {"chatroom_name", "username", "user_name", "room_name", "usrName"}, true,
@@ -457,9 +572,11 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
          FieldTransform::None, "【需探查】群主 username 列名"},
         // 【需探查】 群成员列表字段（分隔符文本或 protobuf/roomdata blob）候选列名
         {"members_blob",
-         {"member_list", "members", "user_name_list", "room_data", "ext_buffer"},
+         {"member_list", "members", "user_name_list", "room_data"},
          false, FieldTransform::ChatroomMemberListFormat,
          "【需探查】群成员列表字段名与编码格式"},
+        {"room_extension", {"ext_buffer"}, false, FieldTransform::None,
+         "【需探查】仅在旧版无独立整数成员表时尝试成员列表解析"},
         // 【需探查】 群内昵称列表候选列名
         {"display_names",
          {"display_name_list", "member_nick_list", "room_nick_list"},
@@ -469,26 +586,39 @@ const SchemaProfile& SchemaProfile::wechat4_default() {
     p.tables.push_back(std::move(chatroom_tbl));
 
     // -------------------------------------------------------------------------
-    // 3. Contact 库：独立群成员关联表（【需探查】）
+    // 3. Contact 库：独立群成员关联表（2026-12-28 Windows 真机 probe）
     // -------------------------------------------------------------------------
     TableSpec member_tbl;
     member_tbl.logical_entity = "chatroom_member";
     member_tbl.expected_db_kind = SourceDbKind::Contact;
     member_tbl.match_kind = TableMatchKind::ExactCaseInsensitive;
-    // 【需探查】 微信 4.x 是否采用独立群成员关联表及表名
     member_tbl.candidates = {"chatroom_member", "chatroom_members", "room_member"};
     member_tbl.table_required = false;
-    member_tbl.probe_note = "【需探查】独立群成员关联表是否存在及列名";
+    member_tbl.probe_note = "文本用户名对或经同库 name2id.rowid 解析的整数 ID 对";
     member_tbl.fields = {
         {"room_username", {"room_username", "chatroom_name", "room_name", "chatroom"}, true,
          FieldTransform::None, "【需探查】群成员表所属群列名"},
         {"member_username", {"member_username", "username", "user_name", "wxid"}, true,
          FieldTransform::None, "【需探查】群成员表成员 username 列名"},
+        {"room_id", {"room_id"}, false, FieldTransform::None, "contact name2id.rowid"},
+        {"member_id", {"member_id"}, false, FieldTransform::None, "contact name2id.rowid"},
         {"group_nickname",
          {"group_nickname", "display_name", "member_nickname", "nick_name", "room_nick"},
          false, FieldTransform::None, "【需探查】群成员表群内昵称列名"},
     };
     p.tables.push_back(std::move(member_tbl));
+
+    // 2026-12-28 Windows probe: contact IDs use the local implicit rowid.
+    // Message shards have a separate mapping with different candidate columns.
+    TableSpec contact_names;
+    contact_names.logical_entity = "contact_name2id";
+    contact_names.expected_db_kind = SourceDbKind::Contact;
+    contact_names.candidates = {"name2id"};
+    contact_names.fields = {
+        {"id", {"rowid"}, true, FieldTransform::None, "SQLite implicit rowid"},
+        {"username", {"username"}, true, FieldTransform::None, "Windows contact name2id"},
+    };
+    p.tables.push_back(std::move(contact_names));
 
     // -------------------------------------------------------------------------
     // 4. Session 库：会话摘要表（【需探查】）
@@ -1023,6 +1153,11 @@ ProbeReport SchemaAdapter::probe_account(
           found_any_msg_table = true;
         }
         TableBinding binding = bind_table_columns(db, tname, cols, *matched_spec);
+        if (binding.member_ids && !binding.degraded &&
+            !read_members(db, profile_, tables_res.value(), binding, nullptr)) {
+          binding.degraded = true;
+          report.warnings.push_back(kMemberWarning);
+        }
         if (!agg.columns_initialized) {
           agg.columns_initialized = true;
           agg.probe.columns = cols;
@@ -1283,6 +1418,7 @@ Result<ContactReadResult> SchemaAdapter::read_contacts_and_chatrooms(
     }
   }
 
+  const auto members = contact_binding(db, profile_, tables, "chatroom_member");
   // 2) Optional chatroom table
   if (const TableSpec* cr_spec = profile_.find_table_spec("chatroom")) {
     std::string cr_table;
@@ -1313,7 +1449,9 @@ Result<ContactReadResult> SchemaAdapter::read_contacts_and_chatrooms(
             };
             const int i_user = idx_of("username");
             const int i_owner = idx_of("owner");
-            const int i_members = idx_of("members_blob");
+            int i_members = idx_of("members_blob");
+            // The Windows ID layout stores opaque metadata in the room extension.
+            if (i_members < 0 && !members.member_ids) i_members = idx_of("room_extension");
             const int i_dnames = idx_of("display_names");
 
             std::vector<std::pair<std::string, int>> unmapped_indices;
@@ -1348,56 +1486,10 @@ Result<ContactReadResult> SchemaAdapter::read_contacts_and_chatrooms(
   }
 
   // 3) Optional chatroom_member table
-  if (const TableSpec* cm_spec = profile_.find_table_spec("chatroom_member")) {
-    std::string cm_table;
-    for (const auto& t : tables) {
-      if (match_exact_ci(t, cm_spec->candidates)) {
-        cm_table = t;
-        break;
-      }
-    }
-    if (!cm_table.empty()) {
-      auto cols_res = read_table_columns(db, cm_table);
-      if (cols_res.ok()) {
-        TableBinding b = bind_table_columns(db, cm_table, cols_res.value(), *cm_spec);
-        if (!b.degraded) {
-          const std::string sql = "SELECT * FROM " + sqlite_quote_ident(cm_table) + ";";
-          auto stmt_res = db.prepare(sql);
-          if (stmt_res.ok()) {
-            auto& stmt = stmt_res.value();
-            std::map<std::string, int> col_idx;
-            for (int c = 0; c < stmt.column_count(); ++c) {
-              col_idx[ascii_lower(stmt.column_name(c))] = c;
-            }
-            const auto idx_of = [&](const char* logical) -> int {
-              auto it = b.bound_columns.find(logical);
-              if (it == b.bound_columns.end()) return -1;
-              auto cit = col_idx.find(ascii_lower(it->second));
-              return cit != col_idx.end() ? cit->second : -1;
-            };
-            const int i_room = idx_of("room_username");
-            const int i_mem = idx_of("member_username");
-            const int i_nick = idx_of("group_nickname");
-
-            while (true) {
-              auto sr = stmt.step();
-              if (!sr.ok() || !sr.value()) break;
-              RawChatroomMemberRow row;
-              if (i_room >= 0) row.room_username = stmt.column_text(i_room);
-              if (i_mem >= 0) row.member_username = stmt.column_text(i_mem);
-              if (row.room_username.empty() || row.member_username.empty()) continue;
-              if (i_nick >= 0) row.group_nickname = stmt.column_text(i_nick);
-              for (const auto& name : b.unknown_columns) {
-                const auto col = col_idx.find(ascii_lower(name));
-                if (col != col_idx.end()) {
-                  row.unmapped.push_back({name, extract_unmapped_column_value(stmt, col->second)});
-                }
-              }
-              out.chatroom_members.push_back(std::move(row));
-            }
-          }
-        }
-      }
+  if (members.degraded || (members.spec && !read_members(db, profile_, tables, members, &out))) {
+    out.degraded = true;
+    if (out.degraded_reason.empty()) {
+      out.degraded_reason = members.member_ids ? kMemberWarning : "Invalid chatroom_member binding";
     }
   }
 

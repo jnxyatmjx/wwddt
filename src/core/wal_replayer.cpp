@@ -21,7 +21,8 @@ std::pair<std::uint32_t, std::uint32_t> wal_checksum_bytes(
   return {s1, s2};
 }
 
-Result<WalIndex> WalReplayer::index_frames(Span<const std::uint8_t> wal_bytes) {
+Result<WalIndex> WalReplayer::index_frames(Span<const std::uint8_t> wal_bytes,
+                                           std::uint32_t physical_pages) {
   WalIndex out;
   if (wal_bytes.empty()) {
     return out;
@@ -75,6 +76,11 @@ Result<WalIndex> WalReplayer::index_frames(Span<const std::uint8_t> wal_bytes) {
   std::vector<PendingFrame> pending;
 
   const std::size_t frame_stride = kWalFrameHeaderSize + CipherParams::kPageSize;
+  // Only pages past the physical file need growth allowance. SQLite may skip
+  // the lock-byte page when crossing it. Standalone sparse replay has no base.
+  std::uint64_t limit = std::uint64_t(physical_pages) +
+                        (wal_bytes.size() - kWalHeaderSize) / frame_stride;
+  if (physical_pages < kLockBytePage && limit >= kLockBytePage) ++limit;
   std::size_t offset = kWalHeaderSize;
 
   while (offset < wal_bytes.size()) {
@@ -119,6 +125,10 @@ Result<WalIndex> WalReplayer::index_frames(Span<const std::uint8_t> wal_bytes) {
       break;
     }
 
+    if (physical_pages && (page_no > limit || db_size_after_commit > limit)) {
+      return Error{ErrorLayer::Engine, ErrorCode::WalCorrupt,
+                   "WAL page number or commit size exceeds source and WAL capacity"};
+    }
     s1 = c_full.first;
     s2 = c_full.second;
     ++out.total_valid_frames;

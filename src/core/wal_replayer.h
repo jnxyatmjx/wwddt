@@ -76,7 +76,9 @@ class WalReplayer {
   // Parses and validates the WAL header, salt generation, and cumulative checksum chain
   // on ciphertext without decrypting pages. Non-fatally truncates at torn trailing frames,
   // checksum breaks, stale salt frames, or uncommitted trailing transactions.
-  static Result<WalIndex> index_frames(Span<const std::uint8_t> wal_bytes);
+  // When materializing a dense mirror, supply the physical source length to bound growth.
+  static Result<WalIndex> index_frames(Span<const std::uint8_t> wal_bytes,
+                                       std::uint32_t physical_pages = 0);
 
   // Indexes committed WAL frames and decrypts the winning latest frame for each committed page.
   static Result<WalReplayResult> replay(

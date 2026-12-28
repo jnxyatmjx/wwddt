@@ -12,6 +12,75 @@ namespace wxdt::test {
 
 namespace {
 
+void test_wal_preallocation_and_checkpoint_growth() {
+  TempDir tmp;
+  const auto source = tmp.path() / "msg.db";
+  const auto wal_path = SnapshotReader::wal_path_for(source);
+  const auto mirror = tmp.path() / "msg.plain.db";
+  const auto salt = make_test_salt(12);
+  auto key = derive_key_from_raw(make_test_raw_key(42), salt);
+  WXDT_CHECK(key);
+  constexpr auto size = CipherParams::kPageSize;
+  auto plain = make_valid_sqlite3_80reserve_2page_db();
+  const auto publish = [&] {
+    auto encrypted = encrypt_plain_db(plain, key.value(), salt);
+    encrypted.resize(8 * size);
+    write_raw_file(source, encrypted);
+  };
+  publish();
+  MirrorCheckpoint cp;
+  WXDT_CHECK(MirrorWriter::materialize_full(source, key.value(), mirror, {}, &cp));
+  auto unchanged = MirrorWriter::apply_incremental(source, key.value(), cp, mirror);
+  WXDT_CHECK(unchanged && unchanged.value().changed_pages == 0);
+  WXDT_CHECK(unchanged.value().checkpoint.page_hmacs == cp.page_hmacs);
+  const auto third = make_synthetic_plain_page(3, 55, 0, 3);
+  SyntheticWalBuilder wal(kWalMagicLittleEndian, 12, 34);
+  wal.append_plain_frame(3, 3, third, key.value(), salt, 15);
+  wal.append_plain_frame(7, 0, third, key.value(), salt, 16);  // Uncommitted.
+  write_raw_file(wal_path, wal.bytes());
+  auto grown = MirrorWriter::apply_incremental(source, key.value(), cp, mirror);
+  WXDT_CHECK(grown && grown.value().changed_pages == 1 && grown.value().total_pages == 3);
+  WXDT_CHECK(grown.value().stats.effective_pages == 2 && grown.value().stats.commit_db_pages == 3);
+  auto expected = plain;
+  write_be32(expected.data() + 28, 3);
+  expected.insert(expected.end(), third.begin(), third.end());
+  WXDT_CHECK(read_shared_file_all(mirror).value() == expected);
+  MirrorCheckpoint replayed;
+  const auto full_path = tmp.path() / "full.db";
+  auto full = MirrorWriter::materialize_full(source, key.value(), full_path, {}, &replayed);
+  WXDT_CHECK(full && full.value().output_pages == 3 && full.value().effective_pages == 2);
+  WXDT_CHECK(read_shared_file_all(full_path).value() == expected);
+  WXDT_CHECK(replayed.page_hmacs == grown.value().checkpoint.page_hmacs);
+
+  std::filesystem::remove(wal_path);
+  auto shrunk = MirrorWriter::apply_incremental(source, key.value(), replayed, mirror);
+  WXDT_CHECK(shrunk && shrunk.value().checkpoint.page_hmacs.size() == 2);
+  WXDT_CHECK(read_shared_file_all(mirror).value() == plain);
+  plain = expected;
+  publish();
+  auto promoted = MirrorWriter::apply_incremental(source, key.value(), shrunk.value().checkpoint, mirror);
+  WXDT_CHECK(promoted && promoted.value().changed_pages == 2 && promoted.value().total_pages == 3);
+  WXDT_CHECK(promoted.value().checkpoint.page_hmacs.size() == 3);
+  WXDT_CHECK(read_shared_file_all(mirror).value() == expected);
+  auto again = MirrorWriter::apply_incremental(source, key.value(), promoted.value().checkpoint, mirror);
+  WXDT_CHECK(again && again.value().changed_pages == 0);
+
+  // A committed frame in the reserve must still pass page authentication.
+  SyntheticWalBuilder invalid(kWalMagicLittleEndian, 12, 34);
+  invalid.append_encrypted_frame(4, 4, std::vector<std::uint8_t>(size));
+  write_raw_file(wal_path, invalid.bytes());
+  auto bad = MirrorWriter::apply_incremental(source, key.value(), promoted.value().checkpoint, mirror);
+  WXDT_CHECK(!bad && bad.error().code == ErrorCode::HmacMismatch && bad.error().page_no == 4);
+  for (auto page : {4u, 0xfffffffeu}) {
+    SyntheticWalBuilder oversized(kWalMagicLittleEndian, 12, 34);
+    oversized.append_plain_frame(page, page == 4 ? 0xfffffffeu : 4u, third, key.value(), salt, 17);
+    write_raw_file(wal_path, oversized.bytes());
+    auto rejected = MirrorWriter::materialize_full(source, key.value(), mirror);
+    WXDT_CHECK(!rejected && rejected.error().code == ErrorCode::WalCorrupt);
+  }
+  WXDT_CHECK(read_shared_file_all(mirror).value() == expected);
+}
+
 void test_sparse_lock_page() {
   static_assert(kLockBytePage == 262145);
   const auto salt = make_test_salt(12);
@@ -219,6 +288,7 @@ void test_old_generation_salt_frames_discarded_and_mirror_truncates_db_pages() {
 }  // namespace
 
 void register_wal_tests() {
+  register_test("wal", "preallocation_and_checkpoint_growth", test_wal_preallocation_and_checkpoint_growth);
   register_test("wal", "sparse_lock_byte_boundary", test_sparse_lock_page);
   register_test("wal", "both_magic_endianness_multi_commit_and_uncommitted_tail",
                 test_both_magic_endianness_multi_commit_and_uncommitted_tail);

@@ -14,6 +14,8 @@ namespace wxdt {
 
 struct MirrorStats {
   std::uint32_t main_db_pages = 0;
+  // Authenticated main database length before WAL replay, excluding proven zero padding.
+  std::uint32_t effective_pages = 0;
   std::uint32_t wal_total_frames = 0;
   std::uint32_t wal_committed_frames = 0;
   std::uint32_t commit_db_pages = 0;

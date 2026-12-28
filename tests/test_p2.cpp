@@ -71,6 +71,103 @@ void test_message_profile() {
   }
 }
 
+void test_preallocated_sync() {
+  Fixture f;
+  const auto path = f.storage / f.shard0;
+  f.initial = "PRAGMA auto_vacuum=NONE;" + f.initial;
+  for (int i = 0; i < 14; ++i) {
+    f.initial += "CREATE TABLE pad" + std::to_string(i) + "(x);";
+  }
+  auto publish = [&] {
+    f.publish(f.shard0, f.initial, 3);
+    auto bytes = checked(read_shared_file_all(path));
+    bytes.resize(10 * 1024 * 1024, 0);
+    write_raw_file(path, bytes);
+  };
+  publish();
+  const auto time = fs::last_write_time(path);
+  f.import_key();
+  auto json = checked(parse_json(f.cli({"sync","--mirror-only","--json"})));
+  bool found = false;
+  WXDT_CHECK(json.get("databases") && json.get("databases")->is_array());
+  for (const auto& db : json.get("databases")->as_array()) {
+    if (db.get("database")->as_string() != f.shard0) continue;
+    WXDT_CHECK(db.get("main_pages")->as_int() == 2560);
+    WXDT_CHECK(db.get("effective_pages") && db.get("effective_pages")->as_int() == 18);
+    WXDT_CHECK(db.get("pages")->as_int() == 18 && db.get("hmac_failures")->as_int() == 0);
+    WXDT_CHECK(db.get("integrity_check")->as_string() == "ok");
+    found = true;
+  }
+  WXDT_CHECK(found);
+  auto sync = [&](std::uint32_t pages) {
+    auto result = checked(SyncService::run({f.root, f.out, f.keys, false, false, true}));
+    WXDT_CHECK(result.exit_code == ExitCode::Ok);
+    auto store = checked(Store::open_readonly(f.store_path));
+    auto cp = checked(store.load_db_checkpoint(account, f.shard0));
+    WXDT_CHECK(cp && cp->output_pages == pages && cp->page_hmacs.size() == pages);
+    WXDT_CHECK(cp->fingerprint == checked(SnapshotReader::read_fingerprint(path)));
+  };
+  sync(18);
+  f.initial += "CREATE TABLE promoted(x);" + f.insert + "(5,109,1,100,0,NULL,NULL,0,'added',NULL);";
+  publish();
+  fs::last_write_time(path, time);  // NTFS can defer timestamp updates.
+  sync(19);
+  WXDT_CHECK(f.message(109).content_text == "added");
+  sync(19);
+}
+
+void test_integer_chatroom_members() {
+  Fixture f;
+  const std::string sql = R"SQL(
+    CREATE TABLE contact(username TEXT);
+    INSERT INTO contact VALUES('offline@chatroom');
+    CREATE TABLE chat_room(id INTEGER PRIMARY KEY, username TEXT, owner TEXT, ext_buffer BLOB);
+    INSERT INTO chat_room VALUES(17,'offline@chatroom','owner',X'010203');
+    CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER);
+    CREATE TABLE name2id(username TEXT);
+    INSERT INTO name2id(rowid,username) VALUES(45,'offline@chatroom'),(12345678901,'private_member'),
+      (17,'ordinary_contact');
+    INSERT INTO chatroom_member VALUES(45,12345678901);
+  )SQL";
+  const std::string source = "contact/contact.db";
+  f.publish(source, sql, 1);
+  f.import_key();
+  auto probe = f.cli({"doctor","--probe","--json"});
+  WXDT_CHECK(probe.find("private_member") == std::string::npos);
+  auto report = f.sync();
+  WXDT_CHECK(!report.probe.contact_degraded && report.probe.profile_match == "compatible");
+  bool bound = false;
+  for (const auto& db : report.probe.databases) {
+    for (const auto& table : db.table_patterns) {
+      if (table.logical_entity != "chatroom_member") continue;
+      WXDT_CHECK(!table.degraded && table.missing_required_fields.empty());
+      bound = true;
+    }
+  }
+  WXDT_CHECK(bound);
+  {
+    auto store = checked(Store::open_readonly(f.store_path));
+    auto group = checked(store.get_chatroom(account, room));
+    WXDT_CHECK(group && group->members.size() == 1);
+    WXDT_CHECK(group->members.front().username == "private_member");
+  }
+
+  // One missing member, one absent room and one collision with a non-room rowid.
+  f.publish(source, sql + "INSERT INTO chatroom_member VALUES(45,999),(99,12345678901),"
+                          "(17,12345678901),(45,'123xyz');", 1);
+  probe = f.cli({"doctor","--probe","--json"}, 5);
+  WXDT_CHECK(probe.find("unresolved") != std::string::npos);
+  WXDT_CHECK(probe.find("12345678901") == std::string::npos && probe.find(room) == std::string::npos);
+  WXDT_CHECK(f.sync(false, ExitCode::Degraded).probe.contact_degraded);
+  auto read = checked(SchemaAdapter().read_contacts_and_chatrooms(f.base / "plain.db"));
+  WXDT_CHECK(read.degraded && read.chatroom_members.size() == 1);
+  WXDT_CHECK(read.chatroom_members.front().room_username == room);
+  f.publish(source, sql + "DROP TABLE name2id;", 1);
+  read = checked(SchemaAdapter().read_contacts_and_chatrooms(f.base / "plain.db"));
+  WXDT_CHECK(read.degraded && read.chatroom_members.empty());
+  WXDT_CHECK(f.sync(false, ExitCode::Degraded).probe.contact_degraded);
+}
+
 void test_pipeline() {
   Fixture f;
   f.import_key();
@@ -321,6 +418,8 @@ void register_p2_tests() {
   register_test("sqlite_integrity", "private_fts_physical_tables", test_private_fts_integrity);
   register_test("p2_domain", "message_profile", test_message_profile);
   register_test("p2_domain", "xml_types_and_provider_failure", test_xml_and_types);
+  register_test("p2_sync", "preallocated_sync", test_preallocated_sync);
+  register_test("p2_sync", "integer_chatroom_members", test_integer_chatroom_members);
   register_test("p2_sync", "encrypted_shards_and_wal", test_pipeline);
   register_test("p2_sync", "checkpoints_edits_and_recalls", test_incremental);
   register_test("p2_sync", "orphan_recovery", test_orphan_recovery);
