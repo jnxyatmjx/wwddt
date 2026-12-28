@@ -1,8 +1,74 @@
-# wxdt — WeChat 4.x Local Data Tool (P5 Media Indexing, Decoding & Serving)
+# wxdt — WeChat 4.x Local Data Tool
 
 `wxdt` is a strictly local, read-only C++17 engine and CLI for inspecting and materializing encrypted SQLCipher 4 databases (including WAL replay) and local media from a local desktop WeChat 4.x installation (`xwechat_files`).
 
-## Current Scope (P0–P5)
+## 快速开始
+
+目标是在 10 分钟内完成下载、解包、导入和首次同步。请使用自己有权访问的本机微信 4.x 账号。首次同步会写入**明文**镜像和查询库，建议使用加密磁盘，预留足够空间，避免云同步目录。下载时间、账号规模和磁盘速度都会影响总耗时。
+
+从 [wxdt 发布页](https://github.com/jnxyatmjx/wwddt/releases) 选择对应系统的 x64 压缩包。包内 `bin` 下只有一个程序，手册和许可在 `share/doc/wxdt`。另按 [wxkit 的安装说明](https://github.com/liusheng22/wxkit#安装与-agent-接入) 安装其 CLI。保持微信登录，在 wxkit 中选定自己的账号，按[数据库密钥导入说明](#import-database-keys)准备该账号的 `keys.json`，确认状态为 `ready` 或 `valid`。请勿分享密钥文件或查询输出。只查看文本时无需图片密钥或 ffmpeg。
+
+### Windows · PowerShell
+
+在下载目录打开 PowerShell。示例假定目录中只有一个匹配的 zip。将账号目录名替换为实际值，微信数据迁移过时也要调整 `$root`。
+
+```powershell
+$zip = Get-Item .\wxdt-*-Windows-*.zip
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath .
+$wxdt = Join-Path $zip.BaseName 'bin\wxdt.exe'
+& $wxdt --version
+wxkit accounts --json
+$id = '替换为账号目录名'
+$root = "$env:USERPROFILE\Documents\xwechat_files\$id"
+$keys = "$env:LOCALAPPDATA\wxkit\accounts\$id\keys.json"
+& $wxdt key import --from-file $keys --root $root --json
+& $wxdt sync --root $root
+& $wxdt sessions --limit 10
+& $wxdt show '替换为第三列会话ID' --account $id --limit 20
+```
+
+### Linux · Bash
+
+在下载目录打开终端，保留一个匹配的 tar.gz。示例使用 `~/Documents/xwechat_files`。根据本机微信数据位置和 wxkit 导出位置修改变量。
+
+```bash
+tar -xzf wxdt-*-Linux-*.tar.gz
+cd wxdt-*-Linux-*/bin
+./wxdt --version
+wxkit accounts --json
+id='替换为账号目录名'
+root="$HOME/Documents/xwechat_files/$id"
+keys='/替换为该账号的私有导出路径/keys.json'
+./wxdt key import --from-file "$keys" --root "$root" --json
+./wxdt sync --root "$root"
+./wxdt sessions --limit 10
+./wxdt show '替换为第三列会话ID' --account "$id" --limit 20
+```
+
+检查导入报告的 `failed` 是否为 0。重复导入会计入 `skipped`。同步后，`sessions` 第一列是账号，第三列是会话 ID。遇到错误先运行 `wxdt doctor --root PATH --json`，查看顶层 `version`、`discovery_status` 和 `exit_code`。下文的 `wxdt` 指解包得到的程序，也可将其所在的 `bin` 加入 PATH。单独查询版本可用 `wxdt --version` 或 `wxdt version --json`。
+
+## 升级说明
+
+1. 停止 `watch`、`serve` 和正在进行的同步。需要回退或保留已从源端删除的历史时，先在受保护的位置备份整个缓存和密钥目录。解包新版本并核对版本号。
+2. P6 沿用 P5 的密钥和缓存格式。使用原来的系统用户、`--keystore` 和 `--out` 路径即可。Windows 的 DPAPI 密钥绑定当前用户，不能直接拿到 Linux 使用。源库更换密钥后重新导入对应文件，再运行 `wxdt key verify --root PATH`。
+3. 通常执行 `wxdt sync --root PATH`。从旧解析器升级后需要补解析历史消息、发现每表最近 200 行之前的修改，或怀疑检查点过期时，运行 `wxdt sync --root PATH --full`。全量同步会重读源行并更新归档，仍保留已有历史。若缓存损坏，先备份，再换空的 `--out` 目录重建。
+
+## 清理本地缓存 · purge
+
+先停止所有使用该缓存的 wxdt 进程。默认只预览，核对路径与字节数后再加 `--yes`。使用自定义路径时，预览和执行必须传入相同的 `--out` 和 `--keystore`。
+
+```bash
+wxdt purge
+wxdt purge --yes
+wxdt purge --include-keys --json
+wxdt purge --include-keys --yes
+```
+
+- 清理范围覆盖缓存中**所有账号**的 `store.db`、WAL、SHM、回滚日志、`mirror/` 和 `media_cache/`。搜索索引和事件表随库删除。源端已删除的历史可能无法重建，SSE 客户端应重置游标。单独导出的文件、`sync --mirror-only` 指定的独立输出和 wxkit 原始文件由用户另行管理。
+- 默认保留数据库和图片密钥。加 `--include-keys --yes` 才删除所选密钥库里的两类密钥，之后需要重新导入。Linux 默认配置在 `~/.config/wxdt`，缓存在 `~/.cache/wxdt`，遵循 XDG。Windows 分别使用 `%APPDATA%\wxdt` 和 `%LOCALAPPDATA%\wxdt`。也可用 `WXDT_CONFIG_DIR`、`WXDT_CACHE_DIR` 覆盖。
+- 命令拒绝源账号目录、指向其他位置的链接和 Windows 重解析点。可用 `--root PATH` 额外保护指定源目录。`--json` 返回 `targets`、`total_bytes` 和 `freed_bytes`，按已删除文件的逻辑长度统计，实际可用空间受硬链接、快照和文件系统影响。删除无法保证物理擦除，尤其在 SSD 上。
+
+## Current Scope (P0–P6)
 
 - **Foundation (`wxdt_core`)**:
   - Account & source database discovery (`db_storage/{message,contact,session}` validation, candidate roots + `--root`).
@@ -18,6 +84,7 @@
 - **P3** adds offline full-text search and streaming exports in four formats.
 - **P4** adds incremental watch, a durable event log and a local HTTP/1.1 API with SSE.
 - **P5** adds offline media indexing, a 6-state media state machine (`media.updated` events), single-byte XOR, fixed-key V1 and user-key V2 image decoding, SILK/AMR header detection with optional system `ffmpeg` voice transcoding, minimal MP4 metadata parsing (`mvhd`/`tkhd`), `GET/HEAD /api/v1/media/{id}`, `wxdt media list/extract`, and real media state / optional HTML `--embed-media` exports.
+- **P6** adds version reporting, cache cleanup, install rules and static-dependency packages for Windows and Linux.
 - **P1 commands**
   - `wxdt doctor [--root PATH] [--keystore DIR] [--json]`
   - `wxdt key import (--from-file PATH | --stdin) [--root PATH] [--keystore DIR] [--json]`
@@ -71,8 +138,8 @@ wxdt sync --root /path/to/xwechat_files --out /private/wxdt
 ```
 
 - **Storage.** The default cache is `$XDG_CACHE_HOME/wxdt` or `~/.cache/wxdt` on Linux and `%LOCALAPPDATA%\wxdt` on Windows. Override with `WXDT_CACHE_DIR` or `--out DIR` on sync and P2 query commands. Use a dedicated directory outside the source account. Both `store.db` and `mirror/<account>/...` contain **plaintext**. Use private permissions (0700 directories and 0600 files on Linux, current-user ACLs on Windows), full-disk encryption and backup exclusions. Keep query output private.
-- **Probe.** `doctor --probe [--root PATH] [--keystore DIR] [--out DIR]` always emits structural JSON. It uses temporary private mirrors, removes them on normal return and leaves the store untouched. It reports redacted accounts, schema fingerprints, candidate bindings, missing and unknown columns, table and index patterns, row-count ranges, type histograms and format counts. No message bodies or raw prefixes appear in the report. See the [Windows verification checklist](P2-PROFILE.md). All current mappings are provisional.
-- **Sync.** `sync --root PATH [--out DIR] [--keystore DIR] [--full] [--json]` processes contact, session and both numbered message shard families (`message/message_N.db` and `message/biz_message_N.db`, decimal N). The default profile prefers the column names reported by the Windows community, including `packed_info_data`. These findings still need local verification. It rebuilds plaintext snapshots with P1 on every run. At the row level, first sync and `--full` read all rows. Other runs refresh metadata and read new message IDs plus the last 200 prior rows per table. Only new or changed rows go through normalization. Use `--full` for older edits. This is an upsert archive, so existing history survives source deletions. Store writes and checkpoints commit together per account. Unavailable sources and incompatible tables are skipped and reported. `--mirror-only` retains the P1 output layout.
+- **Probe.** `doctor --probe [--root PATH] [--keystore DIR] [--out DIR]` always emits structural JSON. It uses temporary private mirrors, removes them on normal return and leaves the store untouched. It reports redacted accounts, schema fingerprints, candidate bindings, missing and unknown columns, table and index patterns, row-count ranges, type histograms and format counts. No message bodies or raw prefixes appear in the report. See the [Windows verification checklist](P2-PROFILE.md). The tested Windows profile covers one installation. Other builds can differ.
+- **Sync.** `sync --root PATH [--out DIR] [--keystore DIR] [--full] [--json]` processes contact, session and both numbered message shard families (`message/message_N.db` and `message/biz_message_N.db`, decimal N). The default profile prefers the column names reported by the Windows community, including `packed_info_data`. Verify optional fields against your local build. It rebuilds plaintext snapshots with P1 on every run. At the row level, first sync and `--full` read all rows. Other runs refresh metadata and read new message IDs plus the last 200 prior rows per table. Only new or changed rows go through normalization. Use `--full` for older edits. This is an upsert archive, so existing history survives source deletions. Store writes and checkpoints commit together per account. Unavailable sources and incompatible tables are skipped and reported. `--mirror-only` retains the P1 output layout.
 - **Queries.** All three commands use the read-only store, support `--json`, `--out DIR` and `--account ID`, and need no key. `sessions [--limit N]` returns most recent conversations first. `contacts [--search TEXT]` uses literal substring matching. Both return JSON arrays. `show <conv_id> [--limit N] [--before CURSOR]` returns the newest page in chronological order. Use `next_cursor` while `has_more` is true. Default page size is 50. Specify the account ID from sessions if multiple accounts have the same conversation. Revoked messages retain previously synced content.
 - **Limits.** Unmatched tables appear as `orphan:<hash>` until metadata resolves them. XML is limited to 256 KiB, depth 32 and 4096 elements. Failed XML parsing keeps the original text.
 
@@ -308,7 +375,7 @@ ctest --test-dir build --output-on-failure
 Install `openssl`, `sqlite3` and `zstd` via [vcpkg](https://github.com/microsoft/vcpkg):
 
 ```powershell
-vcpkg install openssl:x64-windows sqlite3:x64-windows zstd:x64-windows
+vcpkg install openssl "sqlite3[fts5]" zstd --triplet x64-windows
 ```
 
 Configure with `CMAKE_TOOLCHAIN_FILE`, build, and run tests:
@@ -321,6 +388,39 @@ cmake --build build --config Release -j
 ctest --test-dir build -C Release --output-on-failure
 ```
 
+### 静态依赖、安装和发布包
+
+`WXDT_STATIC_DEPS` 默认关闭。开启后 OpenSSL libcrypto、SQLite3 和 zstd 必须有静态开发库。Linux 仍使用系统 libc、libstdc++ 等运行库，请在兼容的发行版上运行。Windows 使用 vcpkg 静态 triplet 和 MSVC 的 /MT（Debug 用 /MTd）。切换 triplet 请新建构建目录。发布包保留[第三方许可声明](THIRD_PARTY.md)。
+
+Linux 在装好上述开发包后执行
+
+```bash
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DWXDT_STATIC_DEPS=ON
+cmake --build build-release -j
+ctest --test-dir build-release --output-on-failure
+cmake --install build-release --prefix "$PWD/build-release/stage"
+(cd build-release && cpack -C Release)
+```
+
+Windows 在 PowerShell 中执行，`VCPKG_ROOT` 指向本机 vcpkg 目录
+
+```powershell
+vcpkg install openssl "sqlite3[fts5]" zstd --triplet x64-windows-static
+cmake -S . -B build-release -A x64 -DWXDT_STATIC_DEPS=ON `
+  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows-static
+cmake --build build-release --config Release -j
+ctest --test-dir build-release -C Release --output-on-failure
+cmake --install build-release --config Release --prefix build-release/stage
+Push-Location build-release
+cpack -C Release
+Pop-Location
+```
+
+CPack 在构建目录生成 `wxdt-<版本>-<系统>-<架构>.tar.gz` 或 `.zip`。发布前先更新 `CMakeLists.txt` 的项目版本。推送匹配 `v*` 的标签会运行两平台静态构建、测试和打包，将压缩包上传为 Actions artifacts。维护者核对标签、版本和文件后手动发布。
+
+可选的性能冒烟测试使用临时合成账号。执行 `cmake --build build-release --config Release --target wxdt_sync_smoke`，再运行 Linux 的 `./build-release/wxdt_sync_smoke` 或 Windows 的 `.\build-release\Release\wxdt_sync_smoke.exe`。输出包含 10 万条文本消息的首次同步和无变化重复同步耗时，不含构造样本和导入密钥的时间。
+
 ---
 
 ## Running Tests
@@ -331,7 +431,7 @@ Run the full synthetic test suite via CTest (uses zero real user data):
 ctest --test-dir build --output-on-failure
 ```
 
-Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `zstd`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`, `image_keys`, `p5_dat`, `p5_formats`, `p5_state`, `p5_media`):
+Or run the test runner binary directly (all suites, or a single suite such as `wal`, `page_codec`, `kdf`, `full_db`, `keystore`, `discovery`, `cli`, `sqlite_integrity`, `p2_domain`, `p2_sync`, `p2_cli`, `zstd`, `p3_search`, `p3_export`, `p3_cli`, `p4_events`, `p4_watch`, `p4_http`, `p4_sse`, `image_keys`, `p5_dat`, `p5_formats`, `p5_state`, `p5_media`, `p6_version`, `p6_purge`):
 
 ```bash
 ./build/wxdt_tests

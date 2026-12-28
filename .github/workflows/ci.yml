@@ -1,0 +1,75 @@
+name: CI
+
+"on":
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    env:
+      STATIC_DEPS: ${{ inputs.package && 'ON' || 'OFF' }}
+      TRIPLET: ${{ inputs.package && 'x64-windows-static' || 'x64-windows' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libsqlite3-dev libzstd-dev
+      - name: Cache vcpkg binary packages
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.os }}-${{ env.TRIPLET }}-${{ hashFiles('.github/workflows/ci.yml', 'cmake/*.cmake') }}
+      - name: Install Windows dependencies and configure
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP vcpkg-cache
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $cache
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install openssl "sqlite3[fts5]" zstd --triplet $env:TRIPLET
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake -S . -B build -A x64 "-DWXDT_STATIC_DEPS=$env:STATIC_DEPS" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=$env:TRIPLET"
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DWXDT_STATIC_DEPS="$STATIC_DEPS"
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Verify installed release executable
+        if: inputs.package
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix stage
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./stage/bin/wxdt --version
+      - name: Build release archive
+        if: inputs.package
+        working-directory: build
+        run: cpack -C Release
+      - name: Upload archive for manual release
+        if: inputs.package
+        uses: actions/upload-artifact@v4
+        with:
+          name: wxdt-${{ runner.os }}-${{ github.ref_name }}
+          path: |
+            build/wxdt-*.tar.gz
+            build/wxdt-*.zip
+          if-no-files-found: error

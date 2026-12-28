@@ -34,6 +34,7 @@
 #include "core/mirror_writer.h"
 #include "core/page_codec.h"
 #include "core/platform.h"
+#include "core/purge.h"
 #include "core/snapshot_reader.h"
 #include "core/sync_service.h"
 
@@ -43,6 +44,10 @@ using namespace wxdt;
 
 void print_usage(std::ostream& os) {
   os << "Usage:\n"
+     << "  wxdt --version\n"
+     << "  wxdt version [--json]\n"
+     << "  wxdt purge [--out DIR] [--keystore DIR] [--root PATH] [--include-keys] [--dry-run | --yes] [--json]\n"
+     << "    Preview by default. Only --yes deletes files. Stop watch/serve first.\n"
      << "  wxdt serve --root PATH [--port N] [--bind ADDR] [--token-file PATH] [--account ID]... [--poll-ms N] [--keystore DIR]\n"
      << "  wxdt watch --root PATH [--account ID]... [--poll-ms N] [--debounce-ms N] [--reconcile-ms N] [--keystore DIR]\n"
      << "  wxdt doctor [--probe] [--root PATH] [--out DIR] [--keystore DIR] [--json]\n"
@@ -171,6 +176,7 @@ int run_sync_service(const SyncOptions& options, bool json) {
   if (json || options.probe_only) {
     JsonValue output = JsonValue::make_object();
     if (options.probe_only) {
+      output.set("version", JsonValue::make_string(WXDT_VERSION));
       output.set("fts5_trigram", JsonValue::make_bool(SearchIndex::available()));
       output.set("search_degraded", JsonValue::make_bool(!SearchIndex::available()));
     }
@@ -489,6 +495,7 @@ int cmd_doctor(const std::vector<std::string>& args) {
   bool empty_account = false;
 
   JsonValue report = JsonValue::make_object();
+  report.set("version", JsonValue::make_string(WXDT_VERSION));
   JsonValue env_obj = JsonValue::make_object();
   const bool fts = SearchIndex::available();
   env_obj.set("fts5_trigram", JsonValue::make_bool(fts));
@@ -1729,6 +1736,65 @@ int cmd_media(const std::vector<std::string>& args) {
   return usage("Unknown 'media' subcommand (expected key|list|extract)");
 }
 
+int cmd_purge(const std::vector<std::string>& args) {
+  const bool json = std::find(args.begin(), args.end(), "--json") != args.end();
+  auto usage = [&](const char* message) {
+    return emit_error({ErrorLayer::Usage, ErrorCode::InvalidArgument, message}, json);
+  };
+  PurgeOptions options{default_cache_dir(), default_config_dir(),
+                       utf8_to_path(get_env_utf8("WXDT_ROOT"))};
+  std::set<std::string> seen;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const auto& arg = args[i];
+    if (arg == "--help" || arg == "-h") {
+      print_usage(std::cout);
+      return 0;
+    }
+    if (!seen.insert(arg == "--store-dir" ? "--out" : arg).second)
+      return usage("Duplicate purge option");
+    if (arg == "--yes") options.execute = true;
+    else if (arg == "--include-keys") options.include_keys = true;
+    else if (arg == "--out" || arg == "--store-dir" || arg == "--keystore" || arg == "--root") {
+      if (++i == args.size() || args[i].empty() || args[i].rfind("--", 0) == 0)
+        return usage("Missing purge option value");
+      const auto path = utf8_to_path(args[i]);
+      if (arg == "--keystore") options.keystore = path;
+      else if (arg == "--root") options.source = path;
+      else options.cache = path;
+    } else if (arg != "--json" && arg != "--dry-run") {
+      return usage("Unknown purge option");
+    }
+  }
+  if (options.execute && seen.count("--dry-run")) return usage("Use --dry-run or --yes");
+  auto result = purge(options);
+  if (!result) return emit_error(result.error(), json);
+  const auto& report = result.value();
+  auto targets = JsonValue::make_array();
+  for (const auto& item : report.targets) {
+    if (json) {
+      auto row = JsonValue::make_object();
+      row.set("path", JsonValue::make_string(path_to_utf8(item.path)));
+      row.set("bytes", JsonValue::make_int(static_cast<std::int64_t>(item.bytes)));
+      targets.push(std::move(row));
+    } else {
+      std::cout << (options.execute ? "deleted " : "would delete ") << cell(path_to_utf8(item.path))
+                << " bytes=" << item.bytes << "\n";
+    }
+  }
+  if (json) {
+    auto output = JsonValue::make_object();
+    output.set("dry_run", JsonValue::make_bool(!options.execute));
+    output.set("targets", std::move(targets));
+    output.set("total_bytes", JsonValue::make_int(static_cast<std::int64_t>(report.total_bytes)));
+    output.set("freed_bytes", JsonValue::make_int(static_cast<std::int64_t>(report.freed_bytes)));
+    std::cout << serialize_json(output, true);
+  } else {
+    if (!options.execute) std::cout << "dry-run (pass --yes to delete) ";
+    std::cout << "total_bytes=" << report.total_bytes << " freed_bytes=" << report.freed_bytes << "\n";
+  }
+  return 0;
+}
+
 int run_cli(const std::vector<std::string>& argv_utf8) {
   disable_crash_dumps();
 
@@ -1742,12 +1808,23 @@ int run_cli(const std::vector<std::string>& argv_utf8) {
     print_usage(std::cout);
     return 0;
   }
-  if (cmd == "--version" || cmd == "-V") {
-    std::cout << "wxdt " WXDT_VERSION "\n";
+  if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+    const bool json = argv_utf8.size() == 3 && argv_utf8[2] == "--json";
+    if (argv_utf8.size() != 2 && !json) {
+      return emit_error({ErrorLayer::Usage, ErrorCode::InvalidArgument, "Usage: wxdt version [--json]"}, false);
+    }
+    if (json) {
+      auto output = JsonValue::make_object();
+      output.set("version", JsonValue::make_string(WXDT_VERSION));
+      std::cout << serialize_json(output, true);
+    } else {
+      std::cout << "wxdt " WXDT_VERSION "\n";
+    }
     return 0;
   }
 
   std::vector<std::string> rest(argv_utf8.begin() + 2, argv_utf8.end());
+  if (cmd == "purge") return cmd_purge(rest);
   if (cmd == "serve" || cmd == "watch") return cmd_watch(cmd == "serve",rest);
   if (cmd == "contacts" || cmd == "sessions" || cmd == "show") {
     return cmd_query(cmd, rest);

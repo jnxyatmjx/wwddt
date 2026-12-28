@@ -16,6 +16,7 @@ void register_zstd_tests();
 void register_p3_tests();
 void register_p4_tests();
 void register_p5_tests();
+void register_p6_tests();
 }  // namespace wxdt::test
 
 int main(int argc, char** argv) {
@@ -32,6 +33,7 @@ int main(int argc, char** argv) {
   register_p3_tests();
   register_p4_tests();
   register_p5_tests();
+  register_p6_tests();
 
   const std::string filter_suite = (argc >= 2 && argv[1] != nullptr) ? argv[1] : "";
 

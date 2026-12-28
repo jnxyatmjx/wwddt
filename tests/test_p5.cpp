@@ -626,6 +626,7 @@ void test_v1_images() {
 
   auto image = make_synthetic_png();
   auto valid = make_v1(image, 19);
+  WXDT_CHECK(valid.size() >= 14);  // Header length fields occupy bytes 6 through 13.
   auto failed = [](const Bytes& data) {
     auto decoded = decode_dat_image(data);
     WXDT_CHECK(decoded.probe.state == "decode_failed" && decoded.bytes.empty());

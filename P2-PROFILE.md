@@ -1,8 +1,10 @@
 # P2 Windows 实机核对清单
 
-除已注明的实机记录外，以下各项仍需探查。表名、字段名和候选顺序来自 [wechat4_default_v1](src/core/adapter.cpp)。尚无实机验证过的完整指纹。建议先在本机运行 `wxdt doctor --probe --root PATH --json`，再用本机抽查核实语义。结构报告不能验证撤回状态码、发送方向等具体含义。不要分享明文库、密钥或聊天查询输出。
+**验证状态（2026-12-28）**　Windows 微信 4.x 真机全链路验证已通过，覆盖密钥导入、同步和查询。P6 开始前 Linux 与 Windows 的 CTest 均为 24/24。该结果限于已测环境，下面保留早期 probe 的观测和未逐项核实的字段。
 
-## 2026-12-28 Windows 真机 probe
+表名、字段名和候选顺序来自 [wechat4_default_v1](src/core/adapter.cpp)。本文未收录完整实机指纹。建议先在本机运行 `wxdt doctor --probe --root PATH --json`，再用本机抽查核实语义。结构报告不能验证撤回状态码、发送方向等具体含义。不要分享明文库、密钥或聊天查询输出。
+
+## 2026-12-28 Windows 真机 probe 历史记录
 
 微信 4.x 的 `contact/contact.db` 中，`contact` 已正确绑定。实测群成员相关结构如下。
 
@@ -14,7 +16,7 @@
 
 尚未确认 `chat_room.id` 与 `name2id.rowid` 是否共用编号。保留能解析的成员，查不到、类型不符或群名无法核对时跳过该行，并在 probe 中标记 `chatroom_member` 和联系人库降级。报告只给出结构性警告，不输出 ID 或用户名。禁止按数字相等直接关联 `chat_room.id`。缺少可选群表时按 Profile 的群后缀核对。
 
-`message_0.db`、`biz_message_0.db`、`message_resource.db`、`message_fts.db` 的物理大小依次为 10、30、30、50 MiB，分别从第 19、22、25、73 页首次报 HMAC 错误。尾部预分配仍待逐库验证。运行 `wxdt sync --mirror-only --root PATH --json`，比较 `main_pages`（物理页数）、`effective_pages`（主库有效页数）和 `pages`（回放 WAL 后的镜像页数）。只有首页验证通过、页大小为 4096、变更计数器与 version-valid-for 一致、声明页数在有效范围内且剩余整段全零时，才会扣除预留尾部。另需核对 `hmac_failures` 和 `integrity_check`。
+`message_0.db`、`biz_message_0.db`、`message_resource.db`、`message_fts.db` 的物理大小依次为 10、30、30、50 MiB，分别从第 19、22、25、73 页首次报 HMAC 错误。尾部预分配仍待逐库验证。运行 `wxdt sync --mirror-only --root PATH --out PRIVATE_DIR --json`，比较 `main_pages`（物理页数）、`effective_pages`（主库有效页数）和 `pages`（回放 WAL 后的镜像页数）。只有首页验证通过、页大小为 4096、变更计数器与 version-valid-for 一致、声明页数在有效范围内且剩余整段全零时，才会扣除预留尾部。另需核对 `hmac_failures` 和 `integrity_check`。
 
 ### 图片媒体实测
 

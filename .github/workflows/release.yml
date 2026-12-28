@@ -1,0 +1,14 @@
+name: Release artifacts
+
+"on":
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    uses: ./.github/workflows/ci.yml
+    with:
+      package: true

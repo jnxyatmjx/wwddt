@@ -85,6 +85,7 @@ class KeyStore {
 
   const std::filesystem::path& config_dir() const noexcept { return config_dir_; }
   std::filesystem::path storage_path() const;
+  std::filesystem::path image_storage_path() const;
 
   // Verifies permissions of config_dir and storage file if they already exist.
   Result<void> check_permissions() const;
@@ -127,7 +128,6 @@ class KeyStore {
  private:
   Result<JsonValue> load_key_array(const std::filesystem::path& path) const;
   Result<void> save_key_array(const std::filesystem::path& path, JsonValue keys) const;
-  std::filesystem::path image_storage_path() const;
   Result<JsonValue> load_image_keys() const;
 
   struct SaltBinding {

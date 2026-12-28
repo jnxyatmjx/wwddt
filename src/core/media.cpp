@@ -1873,7 +1873,7 @@ Result<int> run_subprocess_with_timeout(
 
     ::execvp(program.c_str(), argv_ptrs.data());
     const int err = errno;
-    (void)::write(pipefd[1], &err, sizeof(err));
+    while (::write(pipefd[1], &err, sizeof(err)) < 0 && errno == EINTR) {}
     ::_exit(127);
   }
 
