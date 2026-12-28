@@ -16,16 +16,31 @@
 #include "core/http_server.h"
 #include "sync_fixture.h"
 #include <iostream>
+#include <sstream>
 
 namespace wxdt::test {
 namespace {
 using namespace std::chrono;
 using Clock = steady_clock;
 
-template<class Predicate> void eventually(Predicate predicate, milliseconds timeout = 30s) {
+std::string describe_health(const Watcher& watcher) {
+  std::ostringstream out;
+  for (const auto& [id, h] : watcher.health()) {
+    out << "\n  account=" << id << " status=" << h.status << " syncs=" << h.syncs
+        << " full_syncs=" << h.full_syncs << " failures=" << h.failures
+        << " degraded=" << std::boolalpha << h.degraded
+        << " last_error=" << (h.last_error.empty() ? "<none>" : h.last_error);
+  }
+  return out.str();
+}
+
+template<class Predicate>
+void eventually(const char* label, const Watcher* watcher, Predicate predicate,
+                milliseconds timeout = 30s) {
   auto deadline = Clock::now() + timeout;
   while (!predicate()) {
-    WXDT_CHECK_MSG(Clock::now() < deadline,"condition timed out");
+    WXDT_CHECK_MSG(Clock::now() < deadline, std::string(label) + " timed out after " +
+                   std::to_string(timeout.count()) + " ms" + (watcher ? describe_health(*watcher) : ""));
     std::this_thread::sleep_for(10ms);
   }
 }
@@ -127,39 +142,54 @@ void test_log() {
 void test_watcher() {
   Fixture f;
   f.import_key();
+  // Building each SQLite fixture can take longer than the quiet interval.
+  // Stage complete files under non-.db names so each rename publishes one snapshot.
+  const auto shard = f.storage / f.shard0;
+  f.initial += f.insert + "(5,109,1,100,0,NULL,NULL,0,'added',NULL);";
+  f.publish("added.tmp", f.initial, 3);
+  f.initial += f.insert + "(6,110,1,101,0,NULL,NULL,0,'back',NULL);";
+  f.publish("back.tmp", f.initial, 3);
   auto opts = config(f);
   Watcher watcher(opts);
   WXDT_CHECK(watcher.prepare());
   watcher.start();
   auto state = [&]{ return watcher.health().at(account); };
-  eventually([&]{ return state().syncs==1; });
-  WXDT_CHECK(state().full_syncs==1);
+  eventually("watch startup", &watcher, [&]{ return state().syncs>=1; });
+  const auto initial = state();
+  WXDT_CHECK_MSG(initial.syncs==1 && initial.full_syncs==1, describe_health(watcher));
   auto reader = checked(Store::open_readonly(f.store_path));
   auto sub = checked(watcher.bus().subscribe(reader.db()));
   auto mirror = f.out / "mirror" / account / "contact" / "contact.plain.db";
   auto original_size = fs::file_size(mirror);
   fs::resize_file(mirror,0);
+  // Repeated publishes of the same bytes only change the source mtime.
+  const auto mtime = fs::last_write_time(shard);
   for (int i=0;i<3;++i) {
-    f.publish(f.shard0,f.initial,3);
+    fs::last_write_time(shard, mtime + seconds(i+1));
     std::this_thread::sleep_for(35ms);
   }
-  f.initial += f.insert + "(5,109,1,100,0,NULL,NULL,0,'added',NULL);";
-  f.publish(f.shard0,f.initial,3);
   auto t = Clock::now();
+  fs::rename(f.storage / "added.tmp", shard);
   auto item = sub->next(5s);
   auto elapsed = duration_cast<milliseconds>(Clock::now()-t);
-  WXDT_CHECK(item && item->type=="message.created");
+  WXDT_CHECK_MSG(item && item->type=="message.created",
+                 "watch message.created" + describe_health(watcher));
   WXDT_CHECK(item->data.find(compute_msg_uid_by_server_id(account,room,109))!=std::string::npos);
   std::cout << "source to event " << elapsed.count() << " ms (20 ms poll, 120 ms quiet)\n";
-  eventually([&]{ return state().syncs==2; });
+  eventually("watch debounced sync", &watcher, [&]{ return state().syncs>=2; });
+  WXDT_CHECK_MSG(state().syncs==2, "expected one debounced sync" + describe_health(watcher));
   WXDT_CHECK(elapsed>=90ms);
   WXDT_CHECK(fs::file_size(mirror)==original_size && state().full_syncs==1);
-  fs::rename(f.storage / f.shard0, f.base / "missing");
-  eventually([&]{ return state().failures>=2; });
-  WXDT_CHECK(state().degraded);
-  f.initial += f.insert + "(6,110,1,101,0,NULL,NULL,0,'back',NULL);";
-  f.publish(f.shard0,f.initial,3);
-  eventually([&]{ return !state().degraded && state().syncs>=3; });
+  fs::rename(shard, f.base / "missing");
+  eventually("watch missing shard retry", &watcher, [&]{ return state().failures>=2; });
+  // Event delivery can precede health publication. Recheck the count after the retries.
+  const auto missing = state();
+  WXDT_CHECK_MSG(missing.degraded && missing.syncs==2, describe_health(watcher));
+  fs::rename(f.storage / "back.tmp", shard);
+  eventually("watch shard recovery", &watcher, [&]{
+    const auto h = state();
+    return !h.degraded && h.syncs>=3;
+  });
   WXDT_CHECK(f.message(110).content_text=="back");
   watcher.stop();
 }
@@ -184,10 +214,10 @@ void test_accounts() {
     auto status = watcher.health();
     return status.at(account).full_syncs>=n && status.at("another").full_syncs>=n;
   };
-  eventually([&]{ return count(1); },10s);
+  eventually("both accounts startup", &watcher, [&]{ return count(1); },10s);
   auto reader = checked(Store::open_readonly(f.store_path));
   auto mark = checked(event_range(reader.db())).last;
-  eventually([&]{ return count(2); },10s);
+  eventually("both accounts reconciliation", &watcher, [&]{ return count(2); },10s);
   WXDT_CHECK(checked(event_range(reader.db())).last==mark);
 }
 
@@ -303,7 +333,7 @@ void test_source_to_sse() {
   Watcher watcher(watch);
   WXDT_CHECK(watcher.prepare());
   watcher.start();
-  eventually([&]{ return watcher.health().at(account).syncs==1; });
+  eventually("SSE startup", &watcher, [&]{ return watcher.health().at(account).syncs==1; });
   HttpOptions opts;
   opts.token_file = f.base/"token";
   HttpServer server(watcher,opts);
@@ -323,7 +353,7 @@ void test_source_to_sse() {
     std::cout << "source to loopback SSE " << elapsed.count() << " ms (defaults)\n";
     client.event("conversation.updated");
   }
-  eventually([&]{ return watcher.health().at(account).syncs >= 4; });
+  eventually("SSE three updates", &watcher, [&]{ return watcher.health().at(account).syncs >= 4; });
   auto status = Client(port).get("/api/v1/status", key);
   const auto& health = status.get("watch")->as_array().at(0);
   WXDT_CHECK(health.get("status")->as_string() == "complete_with_index_gaps");
@@ -516,7 +546,8 @@ void test_signal(bool serve) {
   }
   WXDT_CHECK(kill(pid,serve ? SIGTERM : SIGINT)==0);
   int status = 0;
-  eventually([&]{ return waitpid(pid,&status,WNOHANG)==pid; },3s);
+  eventually(serve ? "serve SIGTERM" : "watch SIGINT", nullptr,
+             [&]{ return waitpid(pid,&status,WNOHANG)==pid; },3s);
   child.pid = -1;
   WXDT_CHECK(WIFEXITED(status) && WEXITSTATUS(status)==0);
   if (!serve) return;
