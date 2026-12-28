@@ -24,7 +24,7 @@ jobs:
       STATIC_DEPS: ${{ inputs.package && 'ON' || 'OFF' }}
       TRIPLET: ${{ inputs.package && 'x64-windows-static' || 'x64-windows' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -32,7 +32,7 @@ jobs:
           sudo apt-get install -y libssl-dev libsqlite3-dev libzstd-dev
       - name: Cache vcpkg binary packages
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-${{ matrix.os }}-${{ env.TRIPLET }}-${{ hashFiles('.github/workflows/ci.yml', 'cmake/*.cmake') }}
@@ -66,7 +66,7 @@ jobs:
         run: cpack -C Release
       - name: Upload archive for manual release
         if: inputs.package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wxdt-${{ runner.os }}-${{ github.ref_name }}
           path: |
