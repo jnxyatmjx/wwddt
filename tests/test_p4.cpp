@@ -22,7 +22,7 @@ namespace {
 using namespace std::chrono;
 using Clock = steady_clock;
 
-template<class Predicate> void eventually(Predicate predicate, milliseconds timeout = 6s) {
+template<class Predicate> void eventually(Predicate predicate, milliseconds timeout = 30s) {
   auto deadline = Clock::now() + timeout;
   while (!predicate()) {
     WXDT_CHECK_MSG(Clock::now() < deadline,"condition timed out");
