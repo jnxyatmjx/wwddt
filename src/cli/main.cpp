@@ -1368,25 +1368,38 @@ int cmd_media_key(const std::vector<std::string>& args, bool json) {
     return usage("Expected media key import, list or remove");
   auto dir = default_config_dir();
   std::filesystem::path file;
+  std::filesystem::path root;
   std::string account;
   std::set<std::string> seen;
   for (std::size_t i = 2; i < args.size(); ++i) {
     const auto& arg = args[i];
-    if (!seen.insert(arg).second) return usage("Duplicate media key option");
+    if (arg.rfind("--", 0) == 0 && !seen.insert(arg).second)
+      return usage("Duplicate media key option");
     if (arg == "--json" || (arg == "--stdin" && action == "import")) continue;
     if (arg == "--keystore" || (arg == "--account" && action != "list") ||
+        (arg == "--root" && action == "import") ||
         (arg == "--from-file" && action == "import")) {
       if (++i == args.size() || args[i].empty() || args[i].rfind("--", 0) == 0)
         return usage("Missing media key option value");
       if (arg == "--keystore") dir = utf8_to_path(args[i]);
       else if (arg == "--account") account = args[i];
+      else if (arg == "--root") root = utf8_to_path(args[i]);
       else file = utf8_to_path(args[i]);
-    } else if (action == "import" || is_forbidden_secret_flag(arg)) {
+    } else if (is_forbidden_secret_flag(arg)) {
       return emit_error({ErrorLayer::Usage, ErrorCode::ForbiddenCliSecret,
                          "Command-line keys are forbidden. Use --from-file or --stdin"}, json);
     } else {
       return usage("Unexpected media key argument");
     }
+  }
+
+  if (!root.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec))
+      return usage("--root is not an existing directory");
+    if (!account.empty() && !std::filesystem::is_directory(root / account, ec) &&
+        !std::filesystem::is_directory(root / "xwechat_files" / account, ec))
+      return usage("--account directory not found under --root");
   }
 
   KeyStore keys(dir);
