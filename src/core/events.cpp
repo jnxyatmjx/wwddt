@@ -34,20 +34,27 @@ Result<void> initialize_events(SqliteDb& db) {
         "DROP TABLE legacy_events;"); !r) return r;
   }
 
-  // Keep a compact reference payload. This covers notice-based recalls as well as
-  // direct updates, with exactly the same commit/rollback boundary as the entity.
+  // Payload carries the message text so watch/SSE consumers see the original
+  // content without a follow-up query. Same commit/rollback boundary as the
+  // entity. Triggers are recreated so existing stores pick up payload changes.
   if (auto r = db.exec(R"SQL(
-    CREATE TRIGGER IF NOT EXISTS message_created AFTER INSERT ON messages BEGIN
+    DROP TRIGGER IF EXISTS message_created;
+    DROP TRIGGER IF EXISTS message_changed;
+    CREATE TRIGGER message_created AFTER INSERT ON messages BEGIN
       INSERT INTO event_log(event_type,account_id,conv_id,msg_uid,revision,payload_json)
       VALUES('message.created',new.account_id,new.conv_id,new.msg_uid,new.revision,
-        CASE new.status WHEN 'revoked' THEN '{"status":"revoked"}' ELSE '{"status":"normal"}' END);
+        json_object('status',new.status,'sender',new.sender,'is_self',new.is_self,
+                    'ts',new.ts,'type',new.type,'subtype',new.subtype,
+                    'content_text',new.content_text));
     END;
-    CREATE TRIGGER IF NOT EXISTS message_changed AFTER UPDATE ON messages
+    CREATE TRIGGER message_changed AFTER UPDATE ON messages
     WHEN old.revision<>new.revision BEGIN
       INSERT INTO event_log(event_type,account_id,conv_id,msg_uid,revision,payload_json)
       VALUES(CASE new.status WHEN 'revoked' THEN 'message.revoked' ELSE 'message.updated' END,
         new.account_id,new.conv_id,new.msg_uid,new.revision,
-        CASE new.status WHEN 'revoked' THEN '{"status":"revoked"}' ELSE '{"status":"normal"}' END);
+        json_object('status',new.status,'sender',new.sender,'is_self',new.is_self,
+                    'ts',new.ts,'type',new.type,'subtype',new.subtype,
+                    'content_text',new.content_text));
     END;
     CREATE TRIGGER IF NOT EXISTS conversation_created AFTER INSERT ON conversations BEGIN
       INSERT INTO event_log(event_type,account_id,conv_id,payload_json)
